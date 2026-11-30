@@ -10,3 +10,5 @@ statsmodels
 plotly
 huggingface_hub
 matplotlib
+seaborn
+Pillow
