@@ -179,10 +179,11 @@ from huggingface_hub import snapshot_download
 
 HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 
+
 @st.cache_resource
 def get_dataset_directory():
 
-    # Download/cache the Hugging Face dataset
+    # Download the Hugging Face dataset
     repo_path = Path(
         snapshot_download(
             repo_id=HF_REPO_ID,
@@ -190,25 +191,63 @@ def get_dataset_directory():
         )
     )
 
-    # Find the folder containing both train and valid
+    st.write("Hugging Face snapshot path:", str(repo_path))
+
+    # Display the actual downloaded folder structure
+    st.write("Dataset folders found:")
+
+    for folder, dirs, files in os.walk(repo_path):
+        relative_path = Path(folder).relative_to(repo_path)
+
+        st.write({
+            "folder": str(relative_path),
+            "subfolders": dirs,
+            "files": files[:10]
+        })
+
+    # Search for training and validation folders
     for folder, dirs, files in os.walk(repo_path):
 
-        if "train" in dirs and "valid" in dirs:
+        folder_names = {
+            name.lower(): name for name in dirs
+        }
+
+        train_name = (
+            folder_names.get("train")
+            or folder_names.get("training")
+        )
+
+        valid_name = (
+            folder_names.get("valid")
+            or folder_names.get("validation")
+            or folder_names.get("val")
+        )
+
+        if train_name and valid_name:
+
             dataset_path = Path(folder)
 
-            # Verify that both folders contain class directories
-            train_path = dataset_path / "train"
-            valid_path = dataset_path / "valid"
+            train_path = dataset_path / train_name
+            valid_path = dataset_path / valid_name
 
+            # Check that both folders contain class folders
             if (
-                any(p.is_dir() for p in train_path.iterdir())
+                train_path.is_dir()
+                and valid_path.is_dir()
+                and any(p.is_dir() for p in train_path.iterdir())
                 and any(p.is_dir() for p in valid_path.iterdir())
             ):
+                st.success(
+                    f"Dataset found successfully: {dataset_path}"
+                )
+
                 return str(dataset_path)
 
     raise FileNotFoundError(
-        f"Could not find train and valid folders in Hugging Face dataset: {repo_path}"
+        "Could not find training and validation folders "
+        f"in Hugging Face dataset: {repo_path}"
     )
+
 
 
 DEFAULT_DATA_DIR = get_dataset_directory()
