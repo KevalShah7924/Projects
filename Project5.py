@@ -181,9 +181,19 @@ HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 
 
 @st.cache_resource
-def get_dataset_directory():
 
-    # Download the Hugging Face dataset
+# ─────────────────────────────────────────
+# DATASET CONFIGURATION — HUGGING FACE
+# ─────────────────────────────────────────
+
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+HF_REPO_ID = "Monkey-1-Luffy/bigdata"
+
+
+@st.cache_resource
+def get_dataset_directory():
     repo_path = Path(
         snapshot_download(
             repo_id=HF_REPO_ID,
@@ -191,62 +201,18 @@ def get_dataset_directory():
         )
     )
 
-    st.write("Hugging Face snapshot path:", str(repo_path))
+    images_path = repo_path / "images"
 
-    # Display the actual downloaded folder structure
-    st.write("Dataset folders found:")
-
-    for folder, dirs, files in os.walk(repo_path):
-        relative_path = Path(folder).relative_to(repo_path)
-
-        st.write({
-            "folder": str(relative_path),
-            "subfolders": dirs,
-            "files": files[:10]
-        })
-
-    # Search for training and validation folders
-    for folder, dirs, files in os.walk(repo_path):
-
-        folder_names = {
-            name.lower(): name for name in dirs
-        }
-
-        train_name = (
-            folder_names.get("train")
-            or folder_names.get("training")
+    if not images_path.exists():
+        raise FileNotFoundError(
+            f"Images folder not found: {images_path}"
         )
 
-        valid_name = (
-            folder_names.get("valid")
-            or folder_names.get("validation")
-            or folder_names.get("val")
-        )
+    return str(images_path)
 
-        if train_name and valid_name:
 
-            dataset_path = Path(folder)
+DEFAULT_DATA_DIR = get_dataset_directory()
 
-            train_path = dataset_path / train_name
-            valid_path = dataset_path / valid_name
-
-            # Check that both folders contain class folders
-            if (
-                train_path.is_dir()
-                and valid_path.is_dir()
-                and any(p.is_dir() for p in train_path.iterdir())
-                and any(p.is_dir() for p in valid_path.iterdir())
-            ):
-                st.success(
-                    f"Dataset found successfully: {dataset_path}"
-                )
-
-                return str(dataset_path)
-
-    raise FileNotFoundError(
-        "Could not find training and validation folders "
-        f"in Hugging Face dataset: {repo_path}"
-    )
 
 
 
@@ -360,19 +326,56 @@ st.markdown("""
 # ─────────────────────────────────────────
 #  DATASET LOADING
 # ─────────────────────────────────────────
+
+# ─────────────────────────────────────────
+# DATASET LOADING
+# ─────────────────────────────────────────
+
 @st.cache_data(ttl=600, show_spinner=False)
 def load_datasets(data_dir):
-    train_path = os.path.join(data_dir, 'train')
-    valid_path = os.path.join(data_dir, 'valid')
-    if not os.path.exists(train_path):
-        return None, None
+
     try:
-        train_ds = datasets.ImageFolder(train_path, transform=train_transform)
-        valid_ds = datasets.ImageFolder(valid_path, transform=val_transform)
+        train_dataset = datasets.ImageFolder(
+            data_dir,
+            transform=train_transform
+        )
+
+        valid_dataset = datasets.ImageFolder(
+            data_dir,
+            transform=val_transform
+        )
+
+        if len(train_dataset) < 2:
+            raise ValueError("Not enough images in dataset.")
+
+        indices = torch.randperm(
+            len(train_dataset),
+            generator=torch.Generator().manual_seed(42)
+        ).tolist()
+
+        train_size = int(0.8 * len(indices))
+
+        train_indices = indices[:train_size]
+        valid_indices = indices[train_size:]
+
+        train_ds = torch.utils.data.Subset(
+            train_dataset, train_indices
+        )
+
+        valid_ds = torch.utils.data.Subset(
+            valid_dataset, valid_indices
+        )
+
         return train_ds, valid_ds
+
     except Exception as e:
         st.error(f"Dataset error: {e}")
         return None, None
+
+
+train_dataset, valid_dataset = load_datasets(data_dir)
+CLASSES = st.session_state.classes
+
 
 train_dataset, valid_dataset = load_datasets(data_dir)
 CLASSES = st.session_state.classes
