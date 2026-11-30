@@ -200,13 +200,8 @@ def get_dataset_directory():
         )
     )
 
-    st.write("Hugging Face snapshot path:", str(repo_path))
-    st.write("Files in repository:", os.listdir(repo_path))
-
-    images_path = repo_path / "images"
-
-    if images_path.is_dir():
-        return str(images_path)
+    st.write("Hugging Face dataset path:", str(repo_path))
+    st.write("Files in dataset:", os.listdir(repo_path))
 
     return str(repo_path)
 
