@@ -169,12 +169,50 @@ code { font-family: 'Share Tech Mono', monospace !important; color: var(--accent
 
 
 #  CONFIGURATION
+
+# ─────────────────────────────────────────
+# DATASET CONFIGURATION — HUGGING FACE
+# ─────────────────────────────────────────
+
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
 HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 
-DEFAULT_DATA_DIR = snapshot_download(
-    repo_id=HF_REPO_ID,
-    repo_type="dataset"
-)
+@st.cache_resource
+def get_dataset_directory():
+
+    # Download/cache the Hugging Face dataset
+    repo_path = Path(
+        snapshot_download(
+            repo_id=HF_REPO_ID,
+            repo_type="dataset"
+        )
+    )
+
+    # Find the folder containing both train and valid
+    for folder, dirs, files in os.walk(repo_path):
+
+        if "train" in dirs and "valid" in dirs:
+            dataset_path = Path(folder)
+
+            # Verify that both folders contain class directories
+            train_path = dataset_path / "train"
+            valid_path = dataset_path / "valid"
+
+            if (
+                any(p.is_dir() for p in train_path.iterdir())
+                and any(p.is_dir() for p in valid_path.iterdir())
+            ):
+                return str(dataset_path)
+
+    raise FileNotFoundError(
+        f"Could not find train and valid folders in Hugging Face dataset: {repo_path}"
+    )
+
+
+DEFAULT_DATA_DIR = get_dataset_directory()
+
 ALL_CLASSES      = ['bird', 'drone', 'airplane', 'helicopter']
 CHECKPOINT_PATH  = "aerovision_checkpoint.pth"
 HISTORY_PATH     = "aerovision_history.json"
@@ -221,7 +259,8 @@ with st.sidebar:
     st.markdown('<div class="hud-title" style="font-size:1rem;">⚙ CONFIG</div>', unsafe_allow_html=True)
     st.markdown("---")
 
-    data_dir = st.text_input("Dataset Directory", value=DEFAULT_DATA_DIR)
+    data_dir = DEFAULT_DATA_DIR
+st.sidebar.success("Hugging Face dataset path configured")
 
     # Auto-detect classes from dataset if available
     def detect_classes(data_dir):
