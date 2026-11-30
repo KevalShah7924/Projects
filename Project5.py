@@ -380,11 +380,22 @@ CLASSES = st.session_state.classes
 if train_dataset:
     CLASSES = train_dataset.classes
     st.session_state.classes = CLASSES
-    pin = DEVICE.type == "cuda"
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
-                              num_workers=4, pin_memory=pin, persistent_workers=True)
-    valid_loader = DataLoader(valid_dataset, batch_size=batch_size, shuffle=False,
-                              num_workers=4, pin_memory=pin, persistent_workers=True)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=False
+    )
+
+    valid_loader = DataLoader(
+        valid_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=False
+    )
 
 
 #  MODEL BUILDER
