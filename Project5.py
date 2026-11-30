@@ -169,9 +169,19 @@ code { font-family: 'Share Tech Mono', monospace !important; color: var(--accent
 
 
 #  CONFIGURATION
-DEFAULT_DATA_DIR = snapshot_download(
-    repo_id="Monkey-1-Luffy/bigdata",
+HF_REPO_ID = "Monkey-1-Luffy/bigdata"
+
+HF_ROOT = snapshot_download(
+    repo_id=HF_REPO_ID,
     repo_type="dataset"
+)
+
+DEFAULT_DATA_DIR = HF_ROOT
+
+for root, dirs, files in os.walk(HF_ROOT):
+    if "train" in dirs and "valid" in dirs:
+        DEFAULT_DATA_DIR = root
+        break
 )
 ALL_CLASSES      = ['bird', 'drone', 'airplane', 'helicopter']
 CHECKPOINT_PATH  = "aerovision_checkpoint.pth"
