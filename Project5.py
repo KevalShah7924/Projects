@@ -184,8 +184,6 @@ HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 
 # DATASET CONFIGURATION — HUGGING FACE
 
-HF_REPO_ID = "Monkey-1-Luffy/bigdata"
-
 @st.cache_resource
 def get_dataset_directory():
     repo_path = Path(
@@ -199,18 +197,19 @@ def get_dataset_directory():
     st.write("Hugging Face snapshot path:", str(repo_path))
     st.write("Snapshot contents:", os.listdir(repo_path))
 
-    image_path = repo_path / "image"
+    image_path = repo_path / "images"
 
     if not image_path.exists():
         raise FileNotFoundError(
-            f"Image folder not found in Hugging Face snapshot: {repo_path}"
+            f"'images' folder not found: {repo_path}"
         )
+
+    st.write("Images folder contents:", os.listdir(image_path))
 
     return str(image_path)
 
 
 DEFAULT_DATA_DIR = get_dataset_directory()
-
 
 ALL_CLASSES      = ['bird', 'drone', 'airplane', 'helicopter']
 CHECKPOINT_PATH  = "aerovision_checkpoint.pth"
