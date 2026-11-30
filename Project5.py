@@ -195,15 +195,23 @@ def get_dataset_directory():
         snapshot_download(
             repo_id=HF_REPO_ID,
             repo_type="dataset",
-            revision="main",
-            force_download=True
+            revision="main"
         )
     )
 
-    st.write("Hugging Face dataset path:", str(repo_path))
-    st.write("Files in dataset:", os.listdir(repo_path))
+    image_path = repo_path / "image"
 
-    return str(repo_path)
+    st.write("Hugging Face snapshot:", str(repo_path))
+    st.write("Snapshot contents:", os.listdir(repo_path))
+
+    if not image_path.exists():
+        raise FileNotFoundError(
+            f"'image' folder not found in downloaded dataset: {repo_path}"
+        )
+
+    st.write("Image folder contents:", os.listdir(image_path))
+
+    return str(image_path)
 
 
 DEFAULT_DATA_DIR = get_dataset_directory()
