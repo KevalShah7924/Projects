@@ -260,7 +260,7 @@ with st.sidebar:
     st.markdown("---")
 
     data_dir = DEFAULT_DATA_DIR
-st.sidebar.success("Hugging Face dataset path configured")
+    st.sidebar.success("Hugging Face dataset path configured")
 
     # Auto-detect classes from dataset if available
     def detect_classes(data_dir):
