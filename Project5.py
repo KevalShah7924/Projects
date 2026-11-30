@@ -181,11 +181,8 @@ from huggingface_hub import snapshot_download
 HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 
 
-@st.cache_resource
 
-# ─────────────────────────────────────────
 # DATASET CONFIGURATION — HUGGING FACE
-# ─────────────────────────────────────────
 
 HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 
@@ -199,22 +196,21 @@ def get_dataset_directory():
         )
     )
 
-    image_path = repo_path / "image"
-
-    st.write("Hugging Face snapshot:", str(repo_path))
+    st.write("Hugging Face snapshot path:", str(repo_path))
     st.write("Snapshot contents:", os.listdir(repo_path))
+
+    image_path = repo_path / "image"
 
     if not image_path.exists():
         raise FileNotFoundError(
-            f"'image' folder not found in downloaded dataset: {repo_path}"
+            f"Image folder not found in Hugging Face snapshot: {repo_path}"
         )
-
-    st.write("Image folder contents:", os.listdir(image_path))
 
     return str(image_path)
 
 
 DEFAULT_DATA_DIR = get_dataset_directory()
+
 
 ALL_CLASSES      = ['bird', 'drone', 'airplane', 'helicopter']
 CHECKPOINT_PATH  = "aerovision_checkpoint.pth"
