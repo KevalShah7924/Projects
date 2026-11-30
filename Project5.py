@@ -169,7 +169,10 @@ code { font-family: 'Share Tech Mono', monospace !important; color: var(--accent
 
 
 #  CONFIGURATION
-DEFAULT_DATA_DIR = os.path.join(snapshot_download(repo_id="Monkey-1-Luffy/bigdata", repo_type="dataset", allow_patterns=["images/**"]), "images")
+DEFAULT_DATA_DIR = snapshot_download(
+    repo_id="Monkey-1-Luffy/bigdata",
+    repo_type="dataset"
+)
 ALL_CLASSES      = ['bird', 'drone', 'airplane', 'helicopter']
 CHECKPOINT_PATH  = "aerovision_checkpoint.pth"
 HISTORY_PATH     = "aerovision_history.json"
