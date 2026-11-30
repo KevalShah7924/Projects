@@ -187,33 +187,28 @@ HF_REPO_ID = "Monkey-1-Luffy/bigdata"
 # DATASET CONFIGURATION — HUGGING FACE
 # ─────────────────────────────────────────
 
-from pathlib import Path
-
 HF_REPO_ID = "Monkey-1-Luffy/bigdata"
-
 
 @st.cache_resource
 def get_dataset_directory():
     repo_path = Path(
         snapshot_download(
             repo_id=HF_REPO_ID,
-            repo_type="dataset"
+            repo_type="dataset",
+            revision="main",
+            force_download=True
         )
     )
 
+    st.write("Hugging Face snapshot path:", str(repo_path))
+    st.write("Files in repository:", os.listdir(repo_path))
+
     images_path = repo_path / "images"
 
-    if not images_path.exists():
-        raise FileNotFoundError(
-            f"Images folder not found: {images_path}"
-        )
+    if images_path.is_dir():
+        return str(images_path)
 
-    return str(images_path)
-
-
-DEFAULT_DATA_DIR = get_dataset_directory()
-
-
+    return str(repo_path)
 
 
 DEFAULT_DATA_DIR = get_dataset_directory()
@@ -327,29 +322,26 @@ st.markdown("""
 #  DATASET LOADING
 # ─────────────────────────────────────────
 
-# ─────────────────────────────────────────
-# DATASET LOADING
-# ─────────────────────────────────────────
-
 @st.cache_data(ttl=600, show_spinner=False)
 def load_datasets(data_dir):
-
     try:
-        train_dataset = datasets.ImageFolder(
+        train_source = datasets.ImageFolder(
             data_dir,
             transform=train_transform
         )
 
-        valid_dataset = datasets.ImageFolder(
+        valid_source = datasets.ImageFolder(
             data_dir,
             transform=val_transform
         )
 
-        if len(train_dataset) < 2:
-            raise ValueError("Not enough images in dataset.")
+        if len(train_source) < 2:
+            raise ValueError(
+                "At least 2 labeled images are required."
+            )
 
         indices = torch.randperm(
-            len(train_dataset),
+            len(train_source),
             generator=torch.Generator().manual_seed(42)
         ).tolist()
 
@@ -359,26 +351,33 @@ def load_datasets(data_dir):
         valid_indices = indices[train_size:]
 
         train_ds = torch.utils.data.Subset(
-            train_dataset, train_indices
+            train_source,
+            train_indices
         )
 
         valid_ds = torch.utils.data.Subset(
-            valid_dataset, valid_indices
+            valid_source,
+            valid_indices
         )
+
+        # Preserve attributes used elsewhere in the app
+        train_ds.classes = train_source.classes
+        train_ds.class_to_idx = train_source.class_to_idx
+        train_ds.samples = [
+            train_source.samples[i]
+            for i in train_indices
+        ]
 
         return train_ds, valid_ds
 
     except Exception as e:
-        st.error(f"Dataset error: {e}")
+        st.error(f"Dataset loading failed: {e}")
         return None, None
 
 
 train_dataset, valid_dataset = load_datasets(data_dir)
 CLASSES = st.session_state.classes
 
-
-train_dataset, valid_dataset = load_datasets(data_dir)
-CLASSES = st.session_state.classes
 
 if train_dataset:
     CLASSES = train_dataset.classes
