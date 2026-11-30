@@ -9,3 +9,4 @@ torchvision
 statsmodels
 plotly
 huggingface_hub
+matplotlib
