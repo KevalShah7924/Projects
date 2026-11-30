@@ -8,3 +8,4 @@ torch
 torchvision
 statsmodels
 plotly
+huggingface_hub
