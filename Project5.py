@@ -56,8 +56,10 @@ SEED            = 42
 
 DEVICE  = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 USE_AMP = DEVICE.type == "cuda"                      # mixed precision only on GPU
-# On Windows, DataLoader worker processes clash with Streamlit -> use 0 there
-NUM_WORKERS = 0 if os.name == "nt" else 2
+# Worker processes are unreliable inside Streamlit: Python 3.14 defaults to 'forkserver',
+# which cannot import classes defined in a Streamlit script, and cloud hosts have few CPUs.
+# 0 = load images in the main process (safest). Override: AEROVISION_WORKERS=2
+NUM_WORKERS = int(os.environ.get("AEROVISION_WORKERS", "0"))
 
 EMOJI = {"bird": "🐦", "drone": "🛸"}
 
@@ -179,6 +181,13 @@ def get_data():
     return train_items, val_items
 
 
+def load_rgb(path):
+    """Open an image as RGB. draft() makes big JPEGs decode fast and with little memory."""
+    img = Image.open(path)
+    img.draft("RGB", (448, 448))              # no-op for non-JPEG formats
+    return img.convert("RGB")
+
+
 class ImgDataset(Dataset):
     def __init__(self, items, tf):
         self.items, self.tf = items, tf
@@ -187,13 +196,30 @@ class ImgDataset(Dataset):
         return len(self.items)
 
     def __getitem__(self, i):
-        for j in range(len(self.items)):          # skip unreadable files instead of crashing
+        last_err = None
+        for j in range(10):                   # skip a few corrupt files, then give up
             path, y = self.items[(i + j) % len(self.items)]
             try:
-                return self.tf(Image.open(path).convert("RGB")), y
-            except Exception:
+                img = load_rgb(path)
+            except (OSError, ValueError) as e:        # unreadable / corrupt image only
+                last_err = f"{path}: {type(e).__name__}: {e}"
                 continue
-        raise RuntimeError("No readable images found")
+            return self.tf(img), y            # transform errors are NOT hidden
+        raise RuntimeError(f"10 unreadable images in a row. Last: {last_err}")
+
+
+def check_samples(items, n=12):
+    """Pre-flight: load a few images in the main process and report the REAL errors."""
+    rng = np.random.RandomState(0)
+    pick = rng.choice(len(items), size=min(n, len(items)), replace=False)
+    bad = []
+    for k in pick:
+        path, _ = items[k]
+        try:
+            val_tf(load_rgb(path))
+        except Exception as e:
+            bad.append((path, f"{type(e).__name__}: {e}"))
+    return len(pick), bad
 
 
 def make_loaders(train_items, val_items, batch_size):
@@ -606,7 +632,22 @@ with tab_train:
         if max(tr_counts) > 2 * max(1, min(tr_counts)):
             st.warning("Classes are imbalanced - class weights are applied automatically.")
 
-        if st.button("🚀 START TRAINING"):
+        n_checked, bad = check_samples(train_items)
+        if len(bad) == n_checked:
+            st.error("None of the sampled images could be loaded - training is blocked.")
+            for pth, err in bad[:3]:
+                st.code(f"{pth}\n{err}")
+            can_train = False
+        else:
+            can_train = True
+            if bad:
+                st.warning(f"{len(bad)} of {n_checked} sampled images are unreadable (they will be skipped).")
+                for pth, err in bad[:3]:
+                    st.code(f"{pth}\n{err}")
+            else:
+                st.caption(f"Pre-flight check passed: {n_checked} sample images loaded correctly.")
+
+        if can_train and st.button("🚀 START TRAINING"):
             train_loader, val_loader = make_loaders(train_items, val_items, batch_size)
             model = build_model(arch, unfreeze_all)
             with st.spinner("Training ..."):
