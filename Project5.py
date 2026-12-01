@@ -1,19 +1,25 @@
 # ═══════════════════════════════════════════════════════════════════════
-#  AeroVision AI  -  Bird vs Drone Classifier
+#  AeroVision AI  -  Bird vs Drone Classifier  (GPU-optimised)
 #  Upload an image  ->  "IT IS A BIRD"  or  "IT IS A DRONE"
 #
-#  Run:   streamlit run Project5_bird_drone.py
+#  Run:   streamlit run Project5_bird_drone_gpu.py
 #
-#  Optional: use a local dataset instead of Hugging Face
+#  GPU features: device selector, multi-GPU choice, AMP (bf16 / fp16),
+#  TF32, cuDNN autotune, channels_last, pinned memory + non_blocking copies,
+#  batched GPU inference, images/sec + VRAM monitor, OOM handling.
+#  Falls back to CPU automatically when no CUDA GPU is present.
+#
+#  Optional local dataset:
 #     Windows : set AEROVISION_DATA_DIR=C:\path\to\dataset
 #     Linux/Mac: export AEROVISION_DATA_DIR=/path/to/dataset
-#  The folder only needs sub-folders named "bird" and "drone" somewhere
-#  inside it (optionally inside train/ and valid/).
+#  (needs sub-folders named "bird" and "drone", optionally inside train/ valid/)
 # ═══════════════════════════════════════════════════════════════════════
 
 import io
 import os
+import sys
 import json
+import time
 import zipfile
 from pathlib import Path
 
@@ -53,15 +59,76 @@ VAL_NAMES       = {"valid", "val", "validation"}
 CHECKPOINT_PATH = "aerovision_bird_drone.pth"
 HISTORY_PATH    = "aerovision_history.json"
 SEED            = 42
+EMOJI           = {"bird": "🐦", "drone": "🛸"}
 
-DEVICE  = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-USE_AMP = DEVICE.type == "cuda"                      # mixed precision only on GPU
-# Worker processes are unreliable inside Streamlit: Python 3.14 defaults to 'forkserver',
-# which cannot import classes defined in a Streamlit script, and cloud hosts have few CPUs.
-# 0 = load images in the main process (safest). Override: AEROVISION_WORKERS=2
-NUM_WORKERS = int(os.environ.get("AEROVISION_WORKERS", "0"))
+# ═════════════════════════════════════════
+#  DEVICE / GPU SETUP  (runs before anything else)
+# ═════════════════════════════════════════
+CUDA_AVAILABLE = torch.cuda.is_available()
+CAN_FORK = sys.platform.startswith("linux")         # DataLoader workers only safe with fork (Linux)
 
-EMOJI = {"bird": "🐦", "drone": "🛸"}
+with st.sidebar:
+    st.markdown("### 🖥 DEVICE")
+    dev_choice = st.selectbox("Run on", ["Auto (GPU if available)", "GPU (CUDA)", "CPU"])
+    gpu_index = 0
+    if CUDA_AVAILABLE and torch.cuda.device_count() > 1:
+        gpu_index = st.selectbox("Which GPU", list(range(torch.cuda.device_count())),
+                                 format_func=lambda i: f"{i}: {torch.cuda.get_device_name(i)}")
+    if dev_choice.startswith("GPU") and not CUDA_AVAILABLE:
+        st.warning("No CUDA GPU detected - running on CPU. Install a CUDA build of PyTorch "
+                   "(https://pytorch.org/get-started/locally) on a machine with an NVIDIA GPU.")
+
+want_gpu = not dev_choice.startswith("CPU")
+DEVICE = torch.device(f"cuda:{gpu_index}") if (want_gpu and CUDA_AVAILABLE) else torch.device("cpu")
+IS_GPU = DEVICE.type == "cuda"
+if IS_GPU:
+    torch.cuda.set_device(DEVICE)
+    torch.backends.cudnn.benchmark = True            # autotune conv kernels (fixed 224x224 input)
+    torch.backends.cuda.matmul.allow_tf32 = True     # TF32 on Ampere+ (free speed-up)
+    torch.backends.cudnn.allow_tf32 = True
+
+CAP = torch.cuda.get_device_capability(DEVICE) if IS_GPU else (0, 0)
+# bf16 needs compute capability >= 8.0 (Ampere+); older GPUs (T4, V100) use fp16 + GradScaler
+AMP_DTYPE = torch.float16 if (IS_GPU and CAP[0] < 8) else torch.bfloat16
+MEM_FMT = torch.channels_last if IS_GPU else torch.contiguous_format   # faster convs on tensor cores
+
+with st.sidebar:
+    if IS_GPU:
+        props = torch.cuda.get_device_properties(DEVICE)
+        use_amp_ui = st.checkbox("Mixed precision (AMP) - faster, less VRAM", value=True)
+        st.markdown(f'<span class="badge b-gpu">🟢 CUDA GPU</span>', unsafe_allow_html=True)
+        st.markdown(f"`{props.name}`  \nVRAM `{props.total_memory / 1024**3:.1f} GB` · "
+                    f"capability `{CAP[0]}.{CAP[1]}` · CUDA `{torch.version.cuda}`")
+    else:
+        use_amp_ui = False
+        st.markdown('<span class="badge b-cpu">🔴 CPU</span>', unsafe_allow_html=True)
+        st.caption("Training on CPU is slow. Train on a GPU machine (Colab / Kaggle / local) "
+                   "and upload the .pth file here to predict.")
+    if CAN_FORK:
+        NUM_WORKERS = st.slider("DataLoader workers", 0, 8, 0,
+                                help="0 = safest. On a GPU machine try 2-4 so the GPU is never "
+                                     "waiting for images. If you see worker errors, set back to 0.")
+    else:
+        NUM_WORKERS = 0
+        st.caption("DataLoader workers disabled on this OS (fork not available).")
+
+USE_AMP = IS_GPU and use_amp_ui
+USE_SCALER = USE_AMP and AMP_DTYPE == torch.float16   # GradScaler only needed for fp16
+
+
+def amp():
+    """Autocast context: bf16/fp16 on GPU when enabled, no-op otherwise."""
+    return torch.autocast(device_type=DEVICE.type, dtype=AMP_DTYPE, enabled=USE_AMP)
+
+
+def to_dev_img(x):
+    """Move an image batch to the device (async, channels_last on GPU)."""
+    return x.to(DEVICE, non_blocking=True, memory_format=MEM_FMT)
+
+
+def to_dev(x):
+    return x.to(DEVICE, non_blocking=True)
+
 
 # ─────────────────────────────────────────
 #  STYLE  (dark aviation theme)
@@ -115,6 +182,10 @@ for k, v in {"model_obj": None, "arch": None,
              "train_loss": [], "val_loss": [], "val_acc": []}.items():
     st.session_state.setdefault(k, v)
 
+# If the user switched device, move the existing model along
+if st.session_state.model_obj is not None:
+    st.session_state.model_obj.to(DEVICE).to(memory_format=MEM_FMT)
+
 
 # ═════════════════════════════════════════
 #  DATA
@@ -129,12 +200,7 @@ def get_dataset_root():
 
 
 def index_images(root):
-    """
-    Walk the dataset and keep ONLY bird / drone images.
-    The class comes from the nearest folder named bird/drone (or birds/drones),
-    the split from any folder named train / valid / val.
-    Returns a list of (path, label_index, split_name).
-    """
+    """Keep ONLY bird / drone images. Returns [(path, label_index, split_name)]."""
     root = Path(root)
     samples = []
     for p in root.rglob("*"):
@@ -177,14 +243,13 @@ def get_data():
     counts = {c: sum(1 for _, y, _ in samples if y == i) for i, c in enumerate(CLASSES)}
     if min(counts.values()) < 2:
         raise ValueError(f"Need images in both 'bird' and 'drone' folders. Found: {counts}")
-    train_items, val_items = make_splits(samples)
-    return train_items, val_items
+    return make_splits(samples)
 
 
 def load_rgb(path):
-    """Open an image as RGB. draft() makes big JPEGs decode fast and with little memory."""
+    """Open an image as RGB. draft() = fast, low-memory decoding of big JPEGs."""
     img = Image.open(path)
-    img.draft("RGB", (448, 448))              # no-op for non-JPEG formats
+    img.draft("RGB", (448, 448))                  # no-op for non-JPEG formats
     return img.convert("RGB")
 
 
@@ -197,14 +262,14 @@ class ImgDataset(Dataset):
 
     def __getitem__(self, i):
         last_err = None
-        for j in range(10):                   # skip a few corrupt files, then give up
+        for j in range(10):                       # skip a few corrupt files, then give up
             path, y = self.items[(i + j) % len(self.items)]
             try:
                 img = load_rgb(path)
-            except (OSError, ValueError) as e:        # unreadable / corrupt image only
+            except (OSError, ValueError) as e:    # unreadable / corrupt image only
                 last_err = f"{path}: {type(e).__name__}: {e}"
                 continue
-            return self.tf(img), y            # transform errors are NOT hidden
+            return self.tf(img), y                # transform errors are NOT hidden
         raise RuntimeError(f"10 unreadable images in a row. Last: {last_err}")
 
 
@@ -222,25 +287,20 @@ def check_samples(items, n=12):
     return len(pick), bad
 
 
-def make_loaders(train_items, val_items, batch_size):
-    pin = DEVICE.type == "cuda"
-    kw = dict(batch_size=batch_size, num_workers=NUM_WORKERS, pin_memory=pin,
-              persistent_workers=NUM_WORKERS > 0)
-    return (DataLoader(ImgDataset(train_items, train_tf), shuffle=True,  **kw),
-            DataLoader(ImgDataset(val_items,   val_tf),   shuffle=False, **kw))
-
-
-def make_val_loader(val_items, batch_size):
-    return DataLoader(ImgDataset(val_items, val_tf), batch_size=batch_size, shuffle=False,
-                      num_workers=NUM_WORKERS, pin_memory=DEVICE.type == "cuda",
-                      persistent_workers=NUM_WORKERS > 0)
+def make_loader(items, tf, batch_size, train):
+    kw = dict(batch_size=batch_size, shuffle=train, num_workers=NUM_WORKERS,
+              pin_memory=IS_GPU,                  # page-locked memory -> fast async GPU copies
+              drop_last=train and len(items) > batch_size)   # avoid a size-1 BatchNorm batch
+    if NUM_WORKERS > 0:
+        kw.update(multiprocessing_context="fork", persistent_workers=True, prefetch_factor=2)
+    return DataLoader(ImgDataset(items, tf), **kw)
 
 
 # ═════════════════════════════════════════
 #  MODEL
 # ═════════════════════════════════════════
 def build_model(arch, unfreeze_all=False, pretrained=True):
-    """Pretrained backbone + new 2-class head (bird / drone)."""
+    """Pretrained backbone + new 2-class head (bird / drone), moved to the device."""
     w = "DEFAULT" if pretrained else None
 
     def make(fn):
@@ -273,17 +333,24 @@ def build_model(arch, unfreeze_all=False, pretrained=True):
         for p in m.parameters():
             p.requires_grad = False
     head()                                        # ... then add a fresh, trainable head
-    return m.to(DEVICE)
+    return m.to(DEVICE).to(memory_format=MEM_FMT)
+
+
+def state_cpu(model):
+    return {k: v.detach().cpu() for k, v in model.state_dict().items()}
 
 
 def checkpoint_bytes(model, arch):
     buf = io.BytesIO()
-    torch.save({"model_state": model.state_dict(), "arch": arch, "classes": CLASSES}, buf)
+    torch.save({"model_state": state_cpu(model), "arch": arch, "classes": CLASSES}, buf)
     return buf.getvalue()
 
 
 def load_checkpoint(file_or_path):
-    ckpt = torch.load(file_or_path, map_location=DEVICE)
+    try:
+        ckpt = torch.load(file_or_path, map_location="cpu", weights_only=True)   # safe loading
+    except TypeError:                             # very old PyTorch has no weights_only
+        ckpt = torch.load(file_or_path, map_location="cpu")
     arch = ckpt.get("arch", "ResNet-18")
     model = build_model(arch, pretrained=False)
     model.load_state_dict(ckpt["model_state"])
@@ -314,8 +381,7 @@ def dark_fig(ncols=1, w=8, h=3):
     return fig, axes
 
 
-def train_model(model, arch, train_loader, val_loader, train_items,
-                epochs, lr, use_scheduler):
+def train_model(model, train_loader, val_loader, train_items, epochs, lr, use_scheduler):
     # Class weights keep training fair if one class has more images
     counts = np.bincount([y for _, y in train_items], minlength=len(CLASSES)).astype(float)
     weights = torch.tensor(counts.sum() / (len(CLASSES) * np.maximum(counts, 1)),
@@ -326,22 +392,28 @@ def train_model(model, arch, train_loader, val_loader, train_items,
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs) if use_scheduler else None
 
     try:
-        scaler = torch.amp.GradScaler("cuda", enabled=USE_AMP)
+        scaler = torch.amp.GradScaler("cuda", enabled=USE_SCALER)
     except (AttributeError, TypeError):           # older PyTorch
-        scaler = torch.cuda.amp.GradScaler(enabled=USE_AMP)
+        scaler = torch.cuda.amp.GradScaler(enabled=USE_SCALER)
 
-    hist = {"train_loss": [], "val_loss": [], "val_acc": []}
+    if IS_GPU:
+        torch.cuda.reset_peak_memory_stats(DEVICE)
+
+    hist = {"train_loss": [], "val_loss": [], "val_acc": [], "img_per_sec": []}
     best_acc, best_state = -1.0, None
     bar, status, chart = st.progress(0.0), st.empty(), st.empty()
     total = len(train_loader) * epochs
 
     for ep in range(epochs):
         model.train()
-        run = 0.0
+        run, seen = 0.0, 0
+        if IS_GPU:
+            torch.cuda.synchronize(DEVICE)
+        t0 = time.perf_counter()
         for bi, (x, y) in enumerate(train_loader):
-            x, y = x.to(DEVICE, non_blocking=True), y.to(DEVICE, non_blocking=True)
+            x, y = to_dev_img(x), to_dev(y)
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+            with amp():
                 loss = criterion(model(x), y)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -349,17 +421,21 @@ def train_model(model, arch, train_loader, val_loader, train_items,
             scaler.step(optimizer)
             scaler.update()
             run += loss.item()
+            seen += y.size(0)
             bar.progress(min(1.0, (ep * len(train_loader) + bi + 1) / total))
+        if IS_GPU:
+            torch.cuda.synchronize(DEVICE)
+        ips = seen / max(1e-9, time.perf_counter() - t0)       # training images per second
         tr_loss = run / max(1, len(train_loader))
 
         model.eval()
         v_loss, correct, n = 0.0, 0, 0
         with torch.no_grad():
             for x, y in val_loader:
-                x, y = x.to(DEVICE), y.to(DEVICE)
-                with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+                x, y = to_dev_img(x), to_dev(y)
+                with amp():
                     out = model(x)
-                    v_loss += criterion(out, y).item()
+                v_loss += criterion(out.float(), y).item()
                 correct += (out.argmax(1) == y).sum().item()
                 n += y.size(0)
         v_loss /= max(1, len(val_loader))
@@ -370,14 +446,16 @@ def train_model(model, arch, train_loader, val_loader, train_items,
         hist["train_loss"].append(tr_loss)
         hist["val_loss"].append(v_loss)
         hist["val_acc"].append(v_acc)
+        hist["img_per_sec"].append(ips)
 
         if v_acc > best_acc:                      # remember the best epoch
             best_acc = v_acc
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
+        vram = f" | VRAM `{torch.cuda.max_memory_allocated(DEVICE) / 1024**3:.2f} GB`" if IS_GPU else ""
         status.markdown(f"**Epoch {ep + 1}/{epochs}** | train loss `{tr_loss:.4f}` | "
                         f"val loss `{v_loss:.4f}` | val acc `{v_acc:.2f}%` | "
-                        f"lr `{optimizer.param_groups[0]['lr']:.2e}`")
+                        f"`{ips:.0f} img/s` | lr `{optimizer.param_groups[0]['lr']:.2e}`{vram}")
         fig, ax = dark_fig(2, 10, 3)
         e = range(1, ep + 2)
         ax[0].plot(e, hist["train_loss"], color="#ff6b2b", lw=2, label="Train")
@@ -399,7 +477,7 @@ def train_model(model, arch, train_loader, val_loader, train_items,
         hist["train_loss"], hist["val_loss"], hist["val_acc"]
     with open(HISTORY_PATH, "w") as f:
         json.dump(hist, f)
-    return model, best_acc
+    return model, best_acc, float(np.mean(hist["img_per_sec"]))
 
 
 def evaluate(model, loader):
@@ -407,8 +485,8 @@ def evaluate(model, loader):
     preds, labels = [], []
     with torch.no_grad():
         for x, y in loader:
-            with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
-                out = model(x.to(DEVICE))
+            with amp():
+                out = model(to_dev_img(x))
             preds += out.argmax(1).cpu().tolist()
             labels += y.tolist()
     return (confusion_matrix(labels, preds, labels=[0, 1]),
@@ -416,14 +494,19 @@ def evaluate(model, loader):
                                   target_names=CLASSES, output_dict=True, zero_division=0))
 
 
-def predict(model, img):
-    """Returns (class_index, confidence, [p_bird, p_drone])."""
-    x = val_tf(img.convert("RGB")).unsqueeze(0).to(DEVICE)
+def predict_batch(model, imgs):
+    """Batched GPU inference. imgs = list of PIL images -> array [N, 2] of probabilities."""
+    x = to_dev_img(torch.stack([val_tf(i.convert("RGB")) for i in imgs]))
     model.eval()
     with torch.no_grad():
-        with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+        with amp():
             out = model(x)
-        probs = F.softmax(out.float()[0], dim=0).cpu().numpy()
+        return F.softmax(out.float(), dim=1).cpu().numpy()
+
+
+def predict(model, img):
+    """Returns (class_index, confidence, [p_bird, p_drone]) for one image."""
+    probs = predict_batch(model, [img])[0]
     idx = int(probs.argmax())
     return idx, float(probs[idx]), probs
 
@@ -438,7 +521,7 @@ def verdict_html(idx, conf, threshold):
             f'<div class="conf">{conf:.1%} confident</div></div>')
 
 
-# ─── GradCAM: shows which pixels made the model decide ──────────────────
+# ─── GradCAM: shows which pixels made the model decide (runs in fp32) ───
 def gradcam_layer(model, arch):
     if arch and "ResNet" in arch:
         return model.layer4[-1]
@@ -466,7 +549,7 @@ def gradcam_overlay(model, arch, img, class_idx):
     w = store["grad"].mean(dim=(2, 3), keepdim=True)
     cam = F.relu((w * store["act"]).sum(dim=1, keepdim=True))
     cam = F.interpolate(cam, size=(224, 224), mode="bilinear", align_corners=False)
-    cam = cam.squeeze().cpu().numpy()
+    cam = cam.squeeze().float().cpu().numpy()
     cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
 
     base = np.array(img.convert("RGB").resize((224, 224))).astype(np.float32)
@@ -475,14 +558,18 @@ def gradcam_overlay(model, arch, img, class_idx):
 
 
 # ═════════════════════════════════════════
-#  SIDEBAR
+#  SIDEBAR - training settings
 # ═════════════════════════════════════════
 with st.sidebar:
+    st.markdown("---")
     st.markdown("### ⚙ SETTINGS")
     arch = st.selectbox("Model architecture (for training)",
                         ["ResNet-18", "ResNet-50", "EfficientNet-B0", "MobileNetV3-Large"])
     epochs_in = st.slider("Epochs", 1, 50, 5)
-    batch_size = st.select_slider("Batch size", options=[16, 32, 64, 128], value=32)
+    batch_size = st.select_slider("Batch size", options=[16, 32, 64, 128, 256],
+                                  value=64 if IS_GPU else 32,
+                                  help="Larger = faster on GPU but uses more VRAM. "
+                                       "If you get an out-of-memory error, lower it.")
     lr = st.select_slider("Learning rate", options=[1e-4, 3e-4, 5e-4, 1e-3, 3e-3], value=1e-3,
                           format_func=lambda x: f"{x:.0e}")
     use_sched = st.checkbox("Cosine LR scheduler", value=True)
@@ -491,18 +578,16 @@ with st.sidebar:
     threshold = st.slider("Confidence limit for a clear answer", 0.50, 0.99, 0.60, 0.01,
                           help="Below this, the app says NOT SURE instead of guessing.")
     st.markdown("---")
-    badge = ('<span class="badge b-gpu">🟢 CUDA GPU</span>' if DEVICE.type == "cuda"
-             else '<span class="badge b-cpu">🔴 CPU</span>')
-    st.markdown(f"**Device:** {badge}", unsafe_allow_html=True)
     if st.session_state.model_obj is not None:
-        st.success(f"Model ready: {st.session_state.arch}")
+        st.success(f"Model ready: {st.session_state.arch}  ({'GPU' if IS_GPU else 'CPU'})")
     else:
         st.info("No model yet - train one or load a checkpoint.")
 
-st.markdown("""
+st.markdown(f"""
 <div class="hud">
   <div class="hud-title">🛸 AEROVISION AI</div>
-  <div class="hud-sub">BIRD vs DRONE CLASSIFIER &nbsp;|&nbsp; TRANSFER LEARNING &nbsp;|&nbsp; PyTorch</div>
+  <div class="hud-sub">BIRD vs DRONE CLASSIFIER &nbsp;|&nbsp; TRANSFER LEARNING &nbsp;|&nbsp; PyTorch
+  &nbsp;|&nbsp; {'GPU: ' + torch.cuda.get_device_name(DEVICE) + (' + AMP' if USE_AMP else '') if IS_GPU else 'CPU MODE'}</div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -551,7 +636,7 @@ with tab_pred:
                 plt.close(fig)
 
 # ═════════════════════════════════════════
-#  TAB: BATCH PREDICT
+#  TAB: BATCH PREDICT  (batched on the GPU)
 # ═════════════════════════════════════════
 with tab_batch:
     st.markdown("## BATCH PREDICTION")
@@ -562,23 +647,36 @@ with tab_batch:
         zf = st.file_uploader("Upload a ZIP of images", type=["zip"])
         if zf:
             rows = []
+            CHUNK = 32 if IS_GPU else 8
+            t0 = time.perf_counter()
             with zipfile.ZipFile(io.BytesIO(zf.read())) as z:
                 names = [n for n in z.namelist()
                          if Path(n).suffix.lower() in IMG_EXT and not n.startswith("__MACOSX")]
                 prog = st.progress(0.0)
-                for i, n in enumerate(names):
-                    try:
-                        with z.open(n) as fh:
-                            img = Image.open(fh).convert("RGB")
-                        idx, conf, _ = predict(model, img)
-                        answer = (f"It is a {CLASSES[idx]}" if conf >= threshold
-                                  else f"Not sure (maybe {CLASSES[idx]})")
-                        rows.append({"File": n, "Answer": answer, "Class": CLASSES[idx],
-                                     "Confidence": f"{conf:.1%}"})
-                    except Exception as e:
-                        rows.append({"File": n, "Answer": f"Unreadable ({e})", "Class": "-", "Confidence": "-"})
-                    prog.progress((i + 1) / max(1, len(names)))
+                for s in range(0, len(names), CHUNK):
+                    good_names, imgs = [], []
+                    for n in names[s:s + CHUNK]:
+                        try:
+                            with z.open(n) as fh:
+                                imgs.append(Image.open(fh).convert("RGB"))
+                            good_names.append(n)
+                        except Exception as e:
+                            rows.append({"File": n, "Answer": f"Unreadable ({type(e).__name__})",
+                                         "Class": "-", "Confidence": "-"})
+                    if imgs:
+                        probs = predict_batch(model, imgs)
+                        for n, p in zip(good_names, probs):
+                            idx = int(p.argmax())
+                            conf = float(p[idx])
+                            rows.append({"File": n,
+                                         "Answer": (f"It is a {CLASSES[idx]}" if conf >= threshold
+                                                    else f"Not sure (maybe {CLASSES[idx]})"),
+                                         "Class": CLASSES[idx], "Confidence": f"{conf:.1%}"})
+                    prog.progress(min(1.0, (s + CHUNK) / max(1, len(names))))
             if rows:
+                el = time.perf_counter() - t0
+                st.caption(f"{len(names)} images in {el:.1f}s ({len(names) / max(el, 1e-9):.1f} img/s) "
+                           f"on {'GPU' if IS_GPU else 'CPU'}")
                 df = pd.DataFrame(rows)
                 st.dataframe(df, use_container_width=True)
                 st.download_button("⬇ Download CSV", df.to_csv(index=False),
@@ -600,13 +698,17 @@ with tab_batch:
 # ═════════════════════════════════════════
 with tab_train:
     st.markdown("## TRAINING")
+    if not IS_GPU:
+        st.warning("Running on CPU - training will be slow. Use a GPU machine for training, "
+                   "then upload the .pth checkpoint below for fast predictions anywhere.")
+
     st.markdown("### Option A - Load an existing checkpoint")
     ck = st.file_uploader("Upload .pth checkpoint", type=["pth"])
     if ck:
         try:
             m, a = load_checkpoint(io.BytesIO(ck.read()))
             st.session_state.model_obj, st.session_state.arch = m, a
-            st.success(f"Loaded checkpoint ({a}). Go to the Predict tab.")
+            st.success(f"Loaded checkpoint ({a}) on {'GPU' if IS_GPU else 'CPU'}. Go to the Predict tab.")
         except Exception as e:
             st.error(f"Could not load checkpoint: {e}")
 
@@ -623,7 +725,6 @@ with tab_train:
 
     if data_ok:
         tr_counts = np.bincount([y for _, y in train_items], minlength=2)
-        va_counts = np.bincount([y for _, y in val_items], minlength=2)
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Train images", len(train_items))
         c2.metric("Validation images", len(val_items))
@@ -648,17 +749,28 @@ with tab_train:
                 st.caption(f"Pre-flight check passed: {n_checked} sample images loaded correctly.")
 
         if can_train and st.button("🚀 START TRAINING"):
-            train_loader, val_loader = make_loaders(train_items, val_items, batch_size)
-            model = build_model(arch, unfreeze_all)
-            with st.spinner("Training ..."):
-                model, best = train_model(model, arch, train_loader, val_loader, train_items,
-                                          epochs_in, lr, use_sched)
-            st.session_state.model_obj, st.session_state.arch = model, arch
-            torch.save({"model_state": model.state_dict(), "arch": arch, "classes": CLASSES},
-                       CHECKPOINT_PATH)
-            st.success(f"✅ Done. Best validation accuracy: **{best:.2f}%**. "
-                       f"Saved to `{CHECKPOINT_PATH}`. Open the Predict tab.")
-            st.balloons()
+            try:
+                train_loader = make_loader(train_items, train_tf, batch_size, train=True)
+                val_loader = make_loader(val_items, val_tf, batch_size, train=False)
+                model = build_model(arch, unfreeze_all)
+                with st.spinner("Training ..."):
+                    model, best, avg_ips = train_model(model, train_loader, val_loader, train_items,
+                                                       epochs_in, lr, use_sched)
+                st.session_state.model_obj, st.session_state.arch = model, arch
+                torch.save({"model_state": state_cpu(model), "arch": arch, "classes": CLASSES},
+                           CHECKPOINT_PATH)
+                peak = (f" Peak VRAM: **{torch.cuda.max_memory_allocated(DEVICE) / 1024**3:.2f} GB**."
+                        if IS_GPU else "")
+                st.success(f"✅ Done. Best validation accuracy: **{best:.2f}%**. "
+                           f"Speed: **{avg_ips:.0f} images/s**.{peak} Saved to `{CHECKPOINT_PATH}`. "
+                           f"Open the Predict tab.")
+                st.balloons()
+            except torch.cuda.OutOfMemoryError:
+                st.error("GPU out of memory. Lower the batch size (or pick a smaller model such as "
+                         "ResNet-18 / MobileNetV3) and try again.")
+            finally:
+                if IS_GPU:
+                    torch.cuda.empty_cache()      # release cached VRAM
 
     if st.session_state.model_obj is not None:
         st.download_button("💾 Download current model (.pth)",
@@ -681,7 +793,7 @@ with tab_eval:
             ok = False
             st.warning(f"Dataset not available for evaluation: {e}")
         if ok and st.button("🔬 Run full evaluation"):
-            val_loader = make_val_loader(val_items, batch_size)
+            val_loader = make_loader(val_items, val_tf, batch_size, train=False)
             with st.spinner("Evaluating on the validation set ..."):
                 cmx, rep = evaluate(model, val_loader)
             st.metric("Overall accuracy", f"{rep['accuracy'] * 100:.2f}%")
@@ -723,4 +835,4 @@ with tab_eval:
                 plt.close(fig)
 
 st.markdown("---")
-st.caption("AeroVision AI - Bird vs Drone | PyTorch | Transfer Learning | GradCAM")
+st.caption("AeroVision AI - Bird vs Drone | PyTorch | GPU + AMP | Transfer Learning | GradCAM")
