@@ -623,28 +623,57 @@ with tab_pred:
             with c2:
                 st.markdown(verdict_html(idx, conf, threshold), unsafe_allow_html=True)
                 st.markdown("<br>", unsafe_allow_html=True)
-                fig, ax = dark_fig(1, 5, 2.2)
-                fig, ax = dark_fig(1, 5, 2.2)
+                                # Probability chart
+                plot_probs = np.asarray(probs, dtype=np.float64).reshape(-1)
 
-                probs = np.asarray(probs, dtype=np.float64).flatten()
+                if plot_probs.size != len(CLASSES):
+                    st.warning(
+                        f"Chart skipped: expected {len(CLASSES)} probabilities, "
+                        f"but received {plot_probs.size}."
+                    )
+                else:
+                    plot_probs = np.nan_to_num(
+                        plot_probs, nan=0.0, posinf=1.0, neginf=0.0
+                    )
+                    plot_probs = np.clip(plot_probs, 0.0, 1.0)
 
-                ax[0].barh(
-                    y=np.arange(len(CLASSES)),
-                    width=probs,
-                    color=["#00ff88" if i == idx else "#1a3a5c"
-                           for i in range(len(CLASSES))],
-                    edgecolor="#2a5a7c"
-                )
+                    positions = np.arange(len(CLASSES))
+                    colors = [
+                        "#00ff88" if i == int(idx) else "#1a3a5c"
+                        for i in positions
+                    ]
 
-                ax[0].set_yticks(np.arange(len(CLASSES)))
-                ax[0].set_yticklabels([c.capitalize() for c in CLASSES])
-                ax[0].set_xlim(0, 1)
-                ax[0].set_xlabel("Probability", color="#7fa3c2")
-                for i, p in enumerate(probs):
-                    ax[0].text(min(p + 0.02, 0.85), i, f"{p:.1%}", va="center", color="#c8dff0")
-                plt.tight_layout()
-                st.pyplot(fig)
-                plt.close(fig)
+                    fig, ax = dark_fig(1, 5, 2.2)
+
+                    ax[0].barh(
+                        positions,
+                        plot_probs,
+                        height=0.6,
+                        color=colors,
+                        edgecolor="#2a5a7c"
+                    )
+
+                    ax[0].set_yticks(positions)
+                    ax[0].set_yticklabels(
+                        [c.capitalize() for c in CLASSES]
+                    )
+                    ax[0].set_xlim(0, 1)
+                    ax[0].set_xlabel(
+                        "Probability", color="#7fa3c2"
+                    )
+
+                    for i, p in enumerate(plot_probs):
+                        ax[0].text(
+                            min(float(p) + 0.02, 0.95),
+                            i,
+                            f"{p:.1%}",
+                            va="center",
+                            color="#c8dff0"
+                        )
+
+                    plt.tight_layout()
+                    st.pyplot(fig)
+                    plt.close(fig)
 
 # ═════════════════════════════════════════
 #  TAB: BATCH PREDICT  (batched on the GPU)
