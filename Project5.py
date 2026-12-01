@@ -1,11 +1,22 @@
-#  Project: Aerial Object Classification & Detection (Advanced)
+# ═══════════════════════════════════════════════════════════════════════
+#  AeroVision AI  -  Bird vs Drone Classifier
+#  Upload an image  ->  "IT IS A BIRD"  or  "IT IS A DRONE"
+#
+#  Run:   streamlit run Project5_bird_drone.py
+#
+#  Optional: use a local dataset instead of Hugging Face
+#     Windows : set AEROVISION_DATA_DIR=C:\path\to\dataset
+#     Linux/Mac: export AEROVISION_DATA_DIR=/path/to/dataset
+#  The folder only needs sub-folders named "bird" and "drone" somewhere
+#  inside it (optionally inside train/ and valid/).
+# ═══════════════════════════════════════════════════════════════════════
 
-
-import os
 import io
-import zipfile
-import time
+import os
 import json
+import zipfile
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -16,924 +27,659 @@ from PIL import Image
 
 import torch
 import torch.nn as nn
-import torch.optim as optim
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
-from torch.cuda.amp import GradScaler, autocast
-import torchvision.transforms as transforms
-from torchvision import datasets, models
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import torchvision.transforms as T
+from torchvision import models
 from sklearn.metrics import confusion_matrix, classification_report
 from huggingface_hub import snapshot_download
-from pathlib import Path
-
 
 # ─────────────────────────────────────────
-#  PAGE CONFIG  (must be first st call)
+#  PAGE CONFIG  (must be the first st call)
 # ─────────────────────────────────────────
-st.set_page_config(
-    page_title="AeroVision AI",
-    page_icon="🛸",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+st.set_page_config(page_title="AeroVision AI", page_icon="🛸",
+                   layout="wide", initial_sidebar_state="expanded")
 
 # ─────────────────────────────────────────
-#  CUSTOM CSS  — aviation dark theme
+#  CONSTANTS
+# ─────────────────────────────────────────
+HF_REPO_ID      = "Monkey-1-Luffy/bigdata"
+CLASSES         = ["bird", "drone"]                 # index 0 = bird, 1 = drone
+CLASS_ALIASES   = {"bird": 0, "birds": 0, "drone": 1, "drones": 1, "uav": 1}
+IMG_EXT         = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+TRAIN_NAMES     = {"train", "training"}
+VAL_NAMES       = {"valid", "val", "validation"}
+CHECKPOINT_PATH = "aerovision_bird_drone.pth"
+HISTORY_PATH    = "aerovision_history.json"
+SEED            = 42
+
+DEVICE  = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+USE_AMP = DEVICE.type == "cuda"                      # mixed precision only on GPU
+# On Windows, DataLoader worker processes clash with Streamlit -> use 0 there
+NUM_WORKERS = 0 if os.name == "nt" else 2
+
+EMOJI = {"bird": "🐦", "drone": "🛸"}
+
+# ─────────────────────────────────────────
+#  STYLE  (dark aviation theme)
 # ─────────────────────────────────────────
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&family=Inter:wght@300;400;500&display=swap');
-
-:root {
-    --bg:        #050a14;
-    --panel:     #0b1628;
-    --border:    #1a3a5c;
-    --accent:    #00d4ff;
-    --accent2:   #ff6b2b;
-    --success:   #00ff88;
-    --danger:    #ff3b5c;
-    --text:      #c8dff0;
-    --muted:     #4a7090;
-}
-
-html, body, [class*="css"] {
-    background-color: var(--bg) !important;
-    color: var(--text) !important;
-    font-family: 'Inter', sans-serif;
-}
-
-/* Sidebar */
-section[data-testid="stSidebar"] {
-    background: var(--panel) !important;
-    border-right: 1px solid var(--border);
-}
-
-/* Headings */
-h1, h2, h3 { font-family: 'Orbitron', monospace !important; letter-spacing: 0.05em; }
-h1 { color: var(--accent) !important; font-size: 1.8rem !important; }
-h2 { color: var(--text)   !important; font-size: 1.2rem !important; }
-h3 { color: var(--accent2)!important; font-size: 1rem  !important; }
-
-/* Buttons */
-.stButton > button {
-    background: linear-gradient(135deg, #003d66, #005a8f) !important;
-    color: var(--accent) !important;
-    border: 1px solid var(--accent) !important;
-    border-radius: 4px !important;
-    font-family: 'Orbitron', monospace !important;
-    font-size: 0.75rem !important;
-    letter-spacing: 0.08em !important;
-    padding: 0.5rem 1.2rem !important;
-    transition: all 0.2s ease !important;
-}
-.stButton > button:hover {
-    background: linear-gradient(135deg, #005a8f, #0080c8) !important;
-    box-shadow: 0 0 12px var(--accent) !important;
-}
-
-/* Metric cards */
-[data-testid="metric-container"] {
-    background: var(--panel) !important;
-    border: 1px solid var(--border) !important;
-    border-radius: 6px !important;
-    padding: 0.8rem !important;
-}
-
-/* Inputs */
-.stNumberInput input, .stTextInput input, .stSelectbox select {
-    background: #0a1929 !important;
-    color: var(--accent) !important;
-    border-color: var(--border) !important;
-    font-family: 'Share Tech Mono', monospace !important;
-}
-
-/* Progress bar */
-.stProgress > div > div { background-color: var(--accent) !important; }
-
-/* Info / success / error boxes */
-.stAlert { border-radius: 4px !important; border-left: 3px solid var(--accent) !important; }
-
-/* Divider */
-hr { border-color: var(--border) !important; }
-
-/* Tab styling */
-.stTabs [data-baseweb="tab"] { font-family: 'Orbitron', monospace !important; font-size: 0.7rem !important; }
-.stTabs [aria-selected="true"] { color: var(--accent) !important; border-bottom-color: var(--accent) !important; }
-
-/* Code / mono */
-code { font-family: 'Share Tech Mono', monospace !important; color: var(--accent2) !important; }
-
-/* HUD header bar */
-.hud-header {
-    background: linear-gradient(90deg, #001f3d, #003366);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 1rem 1.5rem;
-    margin-bottom: 1.5rem;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-.hud-title {
-    font-family: 'Orbitron', monospace;
-    font-size: 1.4rem;
-    color: var(--accent);
-    letter-spacing: 0.12em;
-}
-.hud-sub {
-    font-family: 'Share Tech Mono', monospace;
-    font-size: 0.7rem;
-    color: var(--muted);
-    margin-top: 0.3rem;
-}
-.badge {
-    font-family: 'Share Tech Mono', monospace;
-    font-size: 0.65rem;
-    padding: 3px 10px;
-    border-radius: 20px;
-    border: 1px solid;
-}
-.badge-gpu  { color: var(--success); border-color: var(--success); background: rgba(0,255,136,0.08); }
-.badge-cpu  { color: var(--danger);  border-color: var(--danger);  background: rgba(255,59,92,0.08); }
-.badge-amp  { color: var(--accent);  border-color: var(--accent);  background: rgba(0,212,255,0.08); }
-.pred-card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 1.2rem;
-    text-align: center;
-}
-.pred-label { font-family: 'Orbitron', monospace; font-size: 1.5rem; color: var(--accent2); }
-.pred-conf  { font-family: 'Share Tech Mono', monospace; font-size: 1.1rem; color: var(--success); }
+:root { --bg:#050a14; --panel:#0b1628; --border:#1a3a5c; --accent:#00d4ff;
+        --accent2:#ff6b2b; --ok:#00ff88; --text:#c8dff0; --muted:#4a7090; }
+html, body, [class*="css"] { background-color: var(--bg) !important; color: var(--text) !important; }
+section[data-testid="stSidebar"] { background: var(--panel) !important; border-right:1px solid var(--border); }
+h1,h2,h3 { letter-spacing:.05em; }
+h1 { color: var(--accent) !important; } h2 { color: var(--text) !important; } h3 { color: var(--accent2) !important; }
+.stButton > button { background: linear-gradient(135deg,#003d66,#005a8f) !important; color: var(--accent) !important;
+    border:1px solid var(--accent) !important; border-radius:4px !important; }
+.stButton > button:hover { box-shadow: 0 0 12px var(--accent) !important; }
+.hud { background: linear-gradient(90deg,#001f3d,#003366); border:1px solid var(--border);
+       border-radius:6px; padding:1rem 1.5rem; margin-bottom:1.2rem; }
+.hud-title { font-size:1.5rem; color: var(--accent); letter-spacing:.12em; font-weight:700; }
+.hud-sub { font-size:.75rem; color: var(--muted); margin-top:.3rem; }
+.result { background: var(--panel); border:2px solid var(--border); border-radius:10px;
+          padding:1.6rem 1rem; text-align:center; }
+.result .verdict { font-size:2.1rem; font-weight:800; letter-spacing:.06em; }
+.result .conf { font-size:1.1rem; margin-top:.4rem; }
+.result.bird  { border-color:#00ff88; } .result.bird  .verdict { color:#00ff88; }
+.result.drone { border-color:#ff6b2b; } .result.drone .verdict { color:#ff6b2b; }
+.result.unsure{ border-color:#ffd000; } .result.unsure .verdict { color:#ffd000; }
+.badge { font-size:.7rem; padding:3px 10px; border-radius:20px; border:1px solid; }
+.b-gpu { color:#00ff88; border-color:#00ff88; } .b-cpu { color:#ff3b5c; border-color:#ff3b5c; }
 </style>
 """, unsafe_allow_html=True)
 
-
-#  CONFIGURATION
-
 # ─────────────────────────────────────────
-# DATASET CONFIGURATION — HUGGING FACE
-# ─────────────────────────────────────────
-
-from pathlib import Path
-from huggingface_hub import snapshot_download
-
-HF_REPO_ID = "Monkey-1-Luffy/bigdata"
-
-
-
-# DATASET CONFIGURATION — HUGGING FACE
-
-@st.cache_resource
-def get_dataset_directory():
-    repo_path = Path(
-        snapshot_download(
-            repo_id=HF_REPO_ID,
-            repo_type="dataset",
-            revision="main"
-        )
-    )
-
-    st.write("Hugging Face snapshot path:", str(repo_path))
-    st.write("Snapshot contents:", os.listdir(repo_path))
-
-    image_path = repo_path / "images"
-
-    if not image_path.exists():
-        raise FileNotFoundError(
-            f"'images' folder not found: {repo_path}"
-        )
-
-    st.write("Images folder contents:", os.listdir(image_path))
-
-    return str(image_path)
-
-
-DEFAULT_DATA_DIR = get_dataset_directory()
-
-ALL_CLASSES      = ['bird', 'drone', 'airplane', 'helicopter']
-CHECKPOINT_PATH  = "aerovision_checkpoint.pth"
-HISTORY_PATH     = "aerovision_history.json"
-
-DEVICE   = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-USE_AMP  = DEVICE.type == "cuda"          # Mixed precision only on GPU
-SCALER   = GradScaler() if USE_AMP else None
-
 #  TRANSFORMS
-train_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.RandomHorizontalFlip(),
-    transforms.RandomRotation(15),
-    transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2),
-    transforms.RandomAffine(degrees=0, translate=(0.1, 0.1)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+# ─────────────────────────────────────────
+NORM = T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])   # ImageNet stats
+
+train_tf = T.Compose([
+    T.Resize((224, 224)),
+    T.RandomHorizontalFlip(),
+    T.RandomRotation(15),
+    T.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2),
+    T.RandomAffine(degrees=0, translate=(0.1, 0.1)),
+    T.ToTensor(), NORM,
 ])
-
-val_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-])
-
-
-# 
-#  SESSION STATE DEFAULTS
-# 
-for key, val in {
-    "train_loss_history": [],
-    "val_loss_history":   [],
-    "val_acc_history":    [],
-    "classes":            ['bird', 'drone'],
-    "trained":            False,
-}.items():
-    if key not in st.session_state:
-        st.session_state[key] = val
-
-
-
-#  SIDEBAR — CONFIGURATION
-with st.sidebar:
-    st.markdown('<div class="hud-title" style="font-size:1rem;">⚙ CONFIG</div>', unsafe_allow_html=True)
-    st.markdown("---")
-
-    data_dir = DEFAULT_DATA_DIR
-    st.sidebar.success("Hugging Face dataset path configured")
-
-    # Auto-detect classes from dataset if available
-    def detect_classes(data_dir):
-        train_path = os.path.join(data_dir, 'train')
-        if os.path.exists(train_path):
-            return sorted([d for d in os.listdir(train_path)
-                           if os.path.isdir(os.path.join(train_path, d))])
-        return ['bird', 'drone']
-
-    detected = detect_classes(data_dir)
-    st.markdown(f"**Detected classes:** `{', '.join(detected)}`")
-    st.session_state.classes = detected
-
-    st.markdown("---")
-    arch = st.selectbox("Model Architecture", [
-        "ResNet-18", "ResNet-50", "EfficientNet-B0", "MobileNetV3-Large"
-    ])
-
-    epochs_input = st.slider("Epochs", 1, 50, 5)
-    batch_size   = st.select_slider("Batch Size", options=[16, 32, 64, 128], value=64)
-    lr           = st.select_slider("Learning Rate",
-                                    options=[1e-4, 3e-4, 5e-4, 1e-3, 3e-3],
-                                    value=1e-3,
-                                    format_func=lambda x: f"{x:.0e}")
-    use_scheduler = st.checkbox("CosineAnnealingLR Scheduler", value=True)
-    unfreeze_all  = st.checkbox("Unfreeze All Layers (full fine-tune)", value=False)
-
-    st.markdown("---")
-    device_badge = (
-        '<span class="badge badge-gpu">🟢 CUDA GPU</span>' if DEVICE.type == "cuda"
-        else '<span class="badge badge-cpu">🔴 CPU</span>'
-    )
-    amp_badge = '<span class="badge badge-amp">⚡ AMP ON</span>' if USE_AMP else ""
-    st.markdown(f"**Device:** {device_badge} {amp_badge}", unsafe_allow_html=True)
-    if DEVICE.type == "cuda":
-        st.markdown(f"`{torch.cuda.get_device_name(0)}`")
-        mem = torch.cuda.get_device_properties(0).total_memory / 1024**3
-        st.markdown(f"VRAM: `{mem:.1f} GB`")
-
-    st.markdown("---")
-    st.markdown('<div style="font-family:\'Share Tech Mono\',monospace;font-size:0.65rem;color:#4a7090;">AeroVision AI v2.0<br>© 2025 Aerial Intelligence Lab</div>', unsafe_allow_html=True)
-
-
-#  HUD HEADER
-st.markdown("""
-<div class="hud-header">
-    <div>
-        <div class="hud-title">🛸 AEROVISION AI</div>
-        <div class="hud-sub">AERIAL OBJECT CLASSIFICATION & DETECTION SYSTEM — ADVANCED MODULE</div>
-    </div>
-    <div style="text-align:right; font-family:'Share Tech Mono',monospace; font-size:0.65rem; color:#4a7090;">
-        STATUS: ONLINE<br>MODE: CLASSIFICATION<br>ENGINE: PyTorch
-    </div>
-</div>
-""", unsafe_allow_html=True)
-
+val_tf = T.Compose([T.Resize((224, 224)), T.ToTensor(), NORM])
 
 # ─────────────────────────────────────────
-#  DATASET LOADING
+#  SESSION STATE
 # ─────────────────────────────────────────
-
-@st.cache_data(ttl=600, show_spinner=False)
-def load_datasets(data_dir):
-    try:
-        train_source = datasets.ImageFolder(
-            data_dir,
-            transform=train_transform
-        )
-
-        valid_source = datasets.ImageFolder(
-            data_dir,
-            transform=val_transform
-        )
-
-        if len(train_source) < 2:
-            raise ValueError(
-                "At least 2 labeled images are required."
-            )
-
-        indices = torch.randperm(
-            len(train_source),
-            generator=torch.Generator().manual_seed(42)
-        ).tolist()
-
-        train_size = int(0.8 * len(indices))
-
-        train_indices = indices[:train_size]
-        valid_indices = indices[train_size:]
-
-        train_ds = torch.utils.data.Subset(
-            train_source,
-            train_indices
-        )
-
-        valid_ds = torch.utils.data.Subset(
-            valid_source,
-            valid_indices
-        )
-
-        # Preserve attributes used elsewhere in the app
-        train_ds.classes = train_source.classes
-        train_ds.class_to_idx = train_source.class_to_idx
-        train_ds.samples = [
-            train_source.samples[i]
-            for i in train_indices
-        ]
-
-        return train_ds, valid_ds
-
-    except Exception as e:
-        st.error(f"Dataset loading failed: {e}")
-        return None, None
+for k, v in {"model_obj": None, "arch": None,
+             "train_loss": [], "val_loss": [], "val_acc": []}.items():
+    st.session_state.setdefault(k, v)
 
 
-train_dataset, valid_dataset = load_datasets(data_dir)
-CLASSES = st.session_state.classes
+# ═════════════════════════════════════════
+#  DATA
+# ═════════════════════════════════════════
+@st.cache_resource(show_spinner="Downloading dataset from Hugging Face ...")
+def get_dataset_root():
+    """Local override -> else download the HF dataset snapshot (cached)."""
+    local = os.environ.get("AEROVISION_DATA_DIR")
+    if local:
+        return str(Path(local))
+    return str(snapshot_download(repo_id=HF_REPO_ID, repo_type="dataset"))
 
 
-if train_dataset:
-    CLASSES = train_dataset.classes
-    st.session_state.classes = CLASSES
+def index_images(root):
+    """
+    Walk the dataset and keep ONLY bird / drone images.
+    The class comes from the nearest folder named bird/drone (or birds/drones),
+    the split from any folder named train / valid / val.
+    Returns a list of (path, label_index, split_name).
+    """
+    root = Path(root)
+    samples = []
+    for p in root.rglob("*"):
+        if p.suffix.lower() not in IMG_EXT or not p.is_file():
+            continue
+        parts = [x.lower() for x in p.relative_to(root).parts[:-1]]
+        label = next((CLASS_ALIASES[x] for x in reversed(parts) if x in CLASS_ALIASES), None)
+        if label is None:
+            continue                              # airplane, helicopter, etc. are ignored
+        split = "other"
+        for x in parts:
+            if x in TRAIN_NAMES:
+                split = "train"
+            elif x in VAL_NAMES:
+                split = "valid"
+        samples.append((str(p), label, split))
+    return samples
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0,
-        pin_memory=False
-    )
 
-    valid_loader = DataLoader(
-        valid_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=0,
-        pin_memory=False
-    )
+def make_splits(samples, val_frac=0.2):
+    """Use the dataset's own train/valid folders if both exist, else stratified 80/20."""
+    train = [(p, y) for p, y, s in samples if s == "train"]
+    val   = [(p, y) for p, y, s in samples if s == "valid"]
+    if train and val:
+        return train, val
+    rng = np.random.RandomState(SEED)
+    tr, va = [], []
+    for c in range(len(CLASSES)):
+        items = [(p, y) for p, y, _ in samples if y == c]
+        rng.shuffle(items)
+        k = int(len(items) * (1 - val_frac))
+        tr += items[:k]
+        va += items[k:]
+    return tr, va
 
 
-#  MODEL BUILDER
+@st.cache_resource(show_spinner="Indexing images ...")
+def get_data():
+    samples = index_images(get_dataset_root())
+    counts = {c: sum(1 for _, y, _ in samples if y == i) for i, c in enumerate(CLASSES)}
+    if min(counts.values()) < 2:
+        raise ValueError(f"Need images in both 'bird' and 'drone' folders. Found: {counts}")
+    train_items, val_items = make_splits(samples)
+    return train_items, val_items
 
-def build_model(arch_name, num_classes, unfreeze_all=False):
-    if arch_name == "ResNet-18":
-        model = models.resnet18(pretrained=True)
-        if not unfreeze_all:
-            for p in model.parameters(): p.requires_grad = False
-        model.fc = nn.Sequential(
-            nn.Dropout(0.3),
-            nn.Linear(model.fc.in_features, num_classes)
-        )
-    elif arch_name == "ResNet-50":
-        model = models.resnet50(pretrained=True)
-        if not unfreeze_all:
-            for p in model.parameters(): p.requires_grad = False
-        model.fc = nn.Sequential(
-            nn.Dropout(0.4),
-            nn.Linear(model.fc.in_features, 256),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(256, num_classes)
-        )
-    elif arch_name == "EfficientNet-B0":
-        model = models.efficientnet_b0(pretrained=True)
-        if not unfreeze_all:
-            for p in model.parameters(): p.requires_grad = False
-        in_features = model.classifier[1].in_features
-        model.classifier = nn.Sequential(
-            nn.Dropout(0.3),
-            nn.Linear(in_features, num_classes)
-        )
-    elif arch_name == "MobileNetV3-Large":
-        model = models.mobilenet_v3_large(pretrained=True)
-        if not unfreeze_all:
-            for p in model.parameters(): p.requires_grad = False
-        in_features = model.classifier[3].in_features
-        model.classifier[3] = nn.Linear(in_features, num_classes)
+
+class ImgDataset(Dataset):
+    def __init__(self, items, tf):
+        self.items, self.tf = items, tf
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        for j in range(len(self.items)):          # skip unreadable files instead of crashing
+            path, y = self.items[(i + j) % len(self.items)]
+            try:
+                return self.tf(Image.open(path).convert("RGB")), y
+            except Exception:
+                continue
+        raise RuntimeError("No readable images found")
+
+
+def make_loaders(train_items, val_items, batch_size):
+    pin = DEVICE.type == "cuda"
+    kw = dict(batch_size=batch_size, num_workers=NUM_WORKERS, pin_memory=pin,
+              persistent_workers=NUM_WORKERS > 0)
+    return (DataLoader(ImgDataset(train_items, train_tf), shuffle=True,  **kw),
+            DataLoader(ImgDataset(val_items,   val_tf),   shuffle=False, **kw))
+
+
+def make_val_loader(val_items, batch_size):
+    return DataLoader(ImgDataset(val_items, val_tf), batch_size=batch_size, shuffle=False,
+                      num_workers=NUM_WORKERS, pin_memory=DEVICE.type == "cuda",
+                      persistent_workers=NUM_WORKERS > 0)
+
+
+# ═════════════════════════════════════════
+#  MODEL
+# ═════════════════════════════════════════
+def build_model(arch, unfreeze_all=False, pretrained=True):
+    """Pretrained backbone + new 2-class head (bird / drone)."""
+    w = "DEFAULT" if pretrained else None
+
+    def make(fn):
+        try:
+            return fn(weights=w)
+        except Exception as e:                    # e.g. no internet for the weights
+            st.warning(f"Could not load pretrained weights ({e}). Using random init.")
+            return fn(weights=None)
+
+    n = len(CLASSES)
+    if arch == "ResNet-18":
+        m = make(models.resnet18)
+        head = lambda: setattr(m, "fc", nn.Sequential(nn.Dropout(0.3), nn.Linear(m.fc.in_features, n)))
+    elif arch == "ResNet-50":
+        m = make(models.resnet50)
+        head = lambda: setattr(m, "fc", nn.Sequential(
+            nn.Dropout(0.4), nn.Linear(m.fc.in_features, 256), nn.ReLU(),
+            nn.Dropout(0.3), nn.Linear(256, n)))
+    elif arch == "EfficientNet-B0":
+        m = make(models.efficientnet_b0)
+        head = lambda: setattr(m, "classifier", nn.Sequential(
+            nn.Dropout(0.3), nn.Linear(m.classifier[1].in_features, n)))
+    elif arch == "MobileNetV3-Large":
+        m = make(models.mobilenet_v3_large)
+        head = lambda: m.classifier.__setitem__(3, nn.Linear(m.classifier[3].in_features, n))
     else:
-        raise ValueError(f"Unknown arch: {arch_name}")
-    return model.to(DEVICE)
+        raise ValueError(f"Unknown architecture: {arch}")
+
+    if not unfreeze_all:                          # freeze backbone first ...
+        for p in m.parameters():
+            p.requires_grad = False
+    head()                                        # ... then add a fresh, trainable head
+    return m.to(DEVICE)
 
 
-@st.cache_resource(show_spinner=False)
-def get_model(arch_name, num_classes, unfreeze_all):
-    return build_model(arch_name, num_classes, unfreeze_all)
+def checkpoint_bytes(model, arch):
+    buf = io.BytesIO()
+    torch.save({"model_state": model.state_dict(), "arch": arch, "classes": CLASSES}, buf)
+    return buf.getvalue()
 
 
-#  GRAD-CAM
-class GradCAM:
-    def __init__(self, model, target_layer):
-        self.model       = model
-        self.gradients   = None
-        self.activations = None
-        target_layer.register_forward_hook(self._save_activations)
-        target_layer.register_backward_hook(self._save_gradients)
-
-    def _save_activations(self, module, inp, out):
-        self.activations = out.detach()
-
-    def _save_gradients(self, module, grad_in, grad_out):
-        self.gradients = grad_out[0].detach()
-
-    def generate(self, input_tensor, class_idx=None):
-        self.model.eval()
-        output = self.model(input_tensor)
-        if class_idx is None:
-            class_idx = output.argmax(dim=1).item()
-        self.model.zero_grad()
-        output[0, class_idx].backward()
-
-        weights = self.gradients.mean(dim=(2, 3), keepdim=True)
-        cam = (weights * self.activations).sum(dim=1, keepdim=True)
-        cam = F.relu(cam)
-        cam = F.interpolate(cam, size=(224, 224), mode='bilinear', align_corners=False)
-        cam = cam.squeeze().cpu().numpy()
-        cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
-        return cam
+def load_checkpoint(file_or_path):
+    ckpt = torch.load(file_or_path, map_location=DEVICE)
+    arch = ckpt.get("arch", "ResNet-18")
+    model = build_model(arch, pretrained=False)
+    model.load_state_dict(ckpt["model_state"])
+    model.eval()
+    return model, arch
 
 
-def get_gradcam_layer(model, arch_name):
-    if "ResNet" in arch_name:
-        return model.layer4[-1]
-    elif "EfficientNet" in arch_name:
-        return model.features[-1]
-    elif "MobileNet" in arch_name:
-        return model.features[-1]
-    return None
+# Auto-load a previously saved model so predictions work right away
+if st.session_state.model_obj is None and os.path.exists(CHECKPOINT_PATH):
+    try:
+        m, a = load_checkpoint(CHECKPOINT_PATH)
+        st.session_state.model_obj, st.session_state.arch = m, a
+    except Exception as e:
+        st.sidebar.warning(f"Saved checkpoint could not be loaded: {e}")
 
 
-def overlay_gradcam(image_pil, cam):
-    heatmap = cm.jet(cam)[:, :, :3]
-    heatmap = (heatmap * 255).astype(np.uint8)
-    heatmap_img = Image.fromarray(heatmap).resize(image_pil.size, Image.BILINEAR)
-    base = np.array(image_pil.convert("RGB")).astype(np.float32)
-    overlay = 0.55 * base + 0.45 * np.array(heatmap_img).astype(np.float32)
-    return Image.fromarray(overlay.astype(np.uint8))
+# ═════════════════════════════════════════
+#  TRAINING / EVALUATION / PREDICTION
+# ═════════════════════════════════════════
+def dark_fig(ncols=1, w=8, h=3):
+    fig, axes = plt.subplots(1, ncols, figsize=(w, h), facecolor="#050a14")
+    axes = np.atleast_1d(axes)
+    for ax in axes:
+        ax.set_facecolor("#0b1628")
+        ax.tick_params(colors="#7fa3c2")
+        for sp in ax.spines.values():
+            sp.set_color("#1a3a5c")
+    return fig, axes
 
 
-#  TRAINING
-def train_model(model, epochs, lr, use_scheduler):
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
-    optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()),
+def train_model(model, arch, train_loader, val_loader, train_items,
+                epochs, lr, use_scheduler):
+    # Class weights keep training fair if one class has more images
+    counts = np.bincount([y for _, y in train_items], minlength=len(CLASSES)).astype(float)
+    weights = torch.tensor(counts.sum() / (len(CLASSES) * np.maximum(counts, 1)),
+                           dtype=torch.float32, device=DEVICE)
+    criterion = nn.CrossEntropyLoss(weight=weights, label_smoothing=0.1)
+    optimizer = optim.AdamW([p for p in model.parameters() if p.requires_grad],
                             lr=lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs) if use_scheduler else None
 
-    st.session_state.train_loss_history = []
-    st.session_state.val_loss_history   = []
-    st.session_state.val_acc_history    = []
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=USE_AMP)
+    except (AttributeError, TypeError):           # older PyTorch
+        scaler = torch.cuda.amp.GradScaler(enabled=USE_AMP)
 
-    progress_bar = st.progress(0)
-    status_text  = st.empty()
-    chart_holder = st.empty()
+    hist = {"train_loss": [], "val_loss": [], "val_acc": []}
+    best_acc, best_state = -1.0, None
+    bar, status, chart = st.progress(0.0), st.empty(), st.empty()
+    total = len(train_loader) * epochs
 
-    total_batches = len(train_loader) * epochs
-
-    for epoch in range(epochs):
-        # ── Train ──────────────────────────────
+    for ep in range(epochs):
         model.train()
-        running_loss = 0.0
-        for batch_idx, (inputs, labels) in enumerate(train_loader):
-            inputs = inputs.to(DEVICE, non_blocking=True)
-            labels = labels.to(DEVICE, non_blocking=True)
+        run = 0.0
+        for bi, (x, y) in enumerate(train_loader):
+            x, y = x.to(DEVICE, non_blocking=True), y.to(DEVICE, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+                loss = criterion(model(x), y)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            run += loss.item()
+            bar.progress(min(1.0, (ep * len(train_loader) + bi + 1) / total))
+        tr_loss = run / max(1, len(train_loader))
 
-            if USE_AMP:
-                with autocast():
-                    outputs = model(inputs)
-                    loss    = criterion(outputs, labels)
-                SCALER.scale(loss).backward()
-                SCALER.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                SCALER.step(optimizer)
-                SCALER.update()
-            else:
-                outputs = model(inputs)
-                loss    = criterion(outputs, labels)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-
-            running_loss += loss.item()
-            current_batch = epoch * len(train_loader) + batch_idx + 1
-            progress_bar.progress(current_batch / total_batches)
-
-        avg_train_loss = running_loss / len(train_loader)
-
-        # ── Validate ───────────────────────────
         model.eval()
-        val_loss, correct, total = 0.0, 0, 0
+        v_loss, correct, n = 0.0, 0, 0
         with torch.no_grad():
-            for inputs, labels in valid_loader:
-                inputs = inputs.to(DEVICE)
-                labels = labels.to(DEVICE)
-                if USE_AMP:
-                    with autocast():
-                        outputs = model(inputs)
-                        val_loss += criterion(outputs, labels).item()
-                else:
-                    outputs   = model(inputs)
-                    val_loss += criterion(outputs, labels).item()
-                _, preds = torch.max(outputs, 1)
-                correct += (preds == labels).sum().item()
-                total   += labels.size(0)
-
-        avg_val_loss = val_loss / len(valid_loader)
-        val_acc      = correct / total if total > 0 else 0.0
-
-        st.session_state.train_loss_history.append(avg_train_loss)
-        st.session_state.val_loss_history.append(avg_val_loss)
-        st.session_state.val_acc_history.append(val_acc * 100)
+            for x, y in val_loader:
+                x, y = x.to(DEVICE), y.to(DEVICE)
+                with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+                    out = model(x)
+                    v_loss += criterion(out, y).item()
+                correct += (out.argmax(1) == y).sum().item()
+                n += y.size(0)
+        v_loss /= max(1, len(val_loader))
+        v_acc = 100.0 * correct / max(1, n)
 
         if scheduler:
             scheduler.step()
+        hist["train_loss"].append(tr_loss)
+        hist["val_loss"].append(v_loss)
+        hist["val_acc"].append(v_acc)
 
-        status_text.markdown(
-            f"**Epoch {epoch+1}/{epochs}** | "
-            f"Train Loss: `{avg_train_loss:.4f}` | "
-            f"Val Loss: `{avg_val_loss:.4f}` | "
-            f"Val Acc: `{val_acc*100:.2f}%` | "
-            f"LR: `{optimizer.param_groups[0]['lr']:.2e}`"
-        )
+        if v_acc > best_acc:                      # remember the best epoch
+            best_acc = v_acc
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
-        # Live chart
-        fig, axes = plt.subplots(1, 2, figsize=(10, 3),
-                                 facecolor='#050a14')
-        for ax in axes:
-            ax.set_facecolor('#0b1628')
-            ax.tick_params(colors='#4a7090')
-            ax.spines['bottom'].set_color('#1a3a5c')
-            ax.spines['left'].set_color('#1a3a5c')
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-
-        ep_range = range(1, epoch + 2)
-        axes[0].plot(ep_range, st.session_state.train_loss_history, color='#ff6b2b', lw=2, label='Train Loss')
-        axes[0].plot(ep_range, st.session_state.val_loss_history,   color='#00d4ff', lw=2, label='Val Loss')
-        axes[0].set_title("Loss", color='#c8dff0', fontsize=10)
-        axes[0].legend(framealpha=0, labelcolor='#c8dff0', fontsize=8)
-
-        axes[1].plot(ep_range, st.session_state.val_acc_history, color='#00ff88', lw=2)
-        axes[1].set_title("Validation Accuracy (%)", color='#c8dff0', fontsize=10)
-        axes[1].set_ylim(0, 100)
-
+        status.markdown(f"**Epoch {ep + 1}/{epochs}** | train loss `{tr_loss:.4f}` | "
+                        f"val loss `{v_loss:.4f}` | val acc `{v_acc:.2f}%` | "
+                        f"lr `{optimizer.param_groups[0]['lr']:.2e}`")
+        fig, ax = dark_fig(2, 10, 3)
+        e = range(1, ep + 2)
+        ax[0].plot(e, hist["train_loss"], color="#ff6b2b", lw=2, label="Train")
+        ax[0].plot(e, hist["val_loss"], color="#00d4ff", lw=2, label="Val")
+        ax[0].set_title("Loss", color="#c8dff0")
+        ax[0].legend(framealpha=0, labelcolor="#c8dff0", fontsize=8)
+        ax[1].plot(e, hist["val_acc"], color="#00ff88", lw=2)
+        ax[1].set_title("Validation accuracy (%)", color="#c8dff0")
+        ax[1].set_ylim(0, 100)
         plt.tight_layout()
-        chart_holder.pyplot(fig)
+        chart.pyplot(fig)
         plt.close(fig)
 
-    progress_bar.progress(1.0)
-    st.success(f"✅ Training complete! Final Val Accuracy: **{st.session_state.val_acc_history[-1]:.2f}%**")
-    st.balloons()
-    st.session_state.trained = True
-
-    # Save history
-    with open(HISTORY_PATH, 'w') as f:
-        json.dump({
-            "train_loss": st.session_state.train_loss_history,
-            "val_loss":   st.session_state.val_loss_history,
-            "val_acc":    st.session_state.val_acc_history,
-        }, f)
-    return model
-
-
-# ─────────────────────────────────────────
-#  EVALUATE — confusion matrix + report
-# ─────────────────────────────────────────
-def full_evaluate(model, loader, class_names):
+    if best_state is not None:
+        model.load_state_dict(best_state)         # restore the best epoch
     model.eval()
-    all_preds, all_labels = [], []
+    bar.progress(1.0)
+    st.session_state.train_loss, st.session_state.val_loss, st.session_state.val_acc = \
+        hist["train_loss"], hist["val_loss"], hist["val_acc"]
+    with open(HISTORY_PATH, "w") as f:
+        json.dump(hist, f)
+    return model, best_acc
+
+
+def evaluate(model, loader):
+    model.eval()
+    preds, labels = [], []
     with torch.no_grad():
-        for inputs, labels in loader:
-            inputs = inputs.to(DEVICE)
-            if USE_AMP:
-                with autocast():
-                    outputs = model(inputs)
-            else:
-                outputs = model(inputs)
-            _, preds = torch.max(outputs, 1)
-            all_preds.extend(preds.cpu().numpy())
-            all_labels.extend(labels.numpy())
-
-    cm_arr = confusion_matrix(all_labels, all_preds)
-    report = classification_report(all_labels, all_preds,
-                                   target_names=class_names, output_dict=True)
-    return cm_arr, report
+        for x, y in loader:
+            with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+                out = model(x.to(DEVICE))
+            preds += out.argmax(1).cpu().tolist()
+            labels += y.tolist()
+    return (confusion_matrix(labels, preds, labels=[0, 1]),
+            classification_report(labels, preds, labels=[0, 1],
+                                  target_names=CLASSES, output_dict=True, zero_division=0))
 
 
-# ─────────────────────────────────────────
-#  PREDICTION HELPER
-# ─────────────────────────────────────────
-def predict_image(model, image_pil, class_names):
-    tensor = val_transform(image_pil.convert("RGB")).unsqueeze(0).to(DEVICE)
+def predict(model, img):
+    """Returns (class_index, confidence, [p_bird, p_drone])."""
+    x = val_tf(img.convert("RGB")).unsqueeze(0).to(DEVICE)
     model.eval()
     with torch.no_grad():
-        if USE_AMP:
-            with autocast():
-                outputs = model(tensor)
-        else:
-            outputs = model(tensor)
-        probs = F.softmax(outputs[0], dim=0)
-        conf, pred_idx = torch.max(probs, 0)
-    return class_names[pred_idx.item()], conf.item(), probs.cpu().numpy()
+        with torch.autocast(device_type=DEVICE.type, enabled=USE_AMP):
+            out = model(x)
+        probs = F.softmax(out.float()[0], dim=0).cpu().numpy()
+    idx = int(probs.argmax())
+    return idx, float(probs[idx]), probs
 
 
-# ─────────────────────────────────────────
-#  MAIN TABS
-# ─────────────────────────────────────────
-tabs = st.tabs(["📊 Dashboard", "🚀 Train", "🔍 Predict", "📦 Batch Predict", "📈 Analytics"])
+def verdict_html(idx, conf, threshold):
+    name = CLASSES[idx]
+    if conf < threshold:
+        return (f'<div class="result unsure"><div class="verdict">🤔 NOT SURE</div>'
+                f'<div class="conf">Looks slightly more like a {name} ({conf:.1%}) - '
+                f'below the {threshold:.0%} confidence limit</div></div>')
+    return (f'<div class="result {name}"><div class="verdict">{EMOJI[name]} IT IS A {name.upper()}</div>'
+            f'<div class="conf">{conf:.1%} confident</div></div>')
 
-# ══════════════════════════════════════════
-#  TAB 0 — DASHBOARD
-# ══════════════════════════════════════════
-with tabs[0]:
-    st.markdown("## SYSTEM DASHBOARD")
-    if train_dataset:
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Training Samples",   len(train_dataset))
-        c2.metric("Validation Samples", len(valid_dataset))
-        c3.metric("Classes",            len(CLASSES))
-        c4.metric("Architecture",       arch)
 
-        st.markdown("### Class Distribution")
-        train_counts = {cls: 0 for cls in CLASSES}
-        for _, label in train_dataset.samples:
-            train_counts[train_dataset.classes[label]] += 1
+# ─── GradCAM: shows which pixels made the model decide ──────────────────
+def gradcam_layer(model, arch):
+    if arch and "ResNet" in arch:
+        return model.layer4[-1]
+    return model.features[-1]                     # EfficientNet / MobileNet
 
-        fig, ax = plt.subplots(figsize=(8, 3), facecolor='#050a14')
-        ax.set_facecolor('#0b1628')
-        colors = ['#00d4ff', '#ff6b2b', '#00ff88', '#ff3b5c']
-        bars = ax.bar(list(train_counts.keys()), list(train_counts.values()),
-                      color=colors[:len(CLASSES)], edgecolor='#1a3a5c', linewidth=0.8)
-        ax.set_title("Training Samples per Class", color='#c8dff0', fontsize=11)
-        ax.tick_params(colors='#4a7090')
-        for spine in ax.spines.values(): spine.set_color('#1a3a5c')
-        for bar, val in zip(bars, train_counts.values()):
-            ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 1,
-                    str(val), ha='center', color='#c8dff0', fontsize=9)
-        plt.tight_layout()
-        st.pyplot(fig)
-        plt.close(fig)
+
+def gradcam_overlay(model, arch, img, class_idx):
+    store = {}
+
+    def fwd_hook(_, __, out):
+        store["act"] = out.detach()
+        out.register_hook(lambda g: store.__setitem__("grad", g.detach()))
+
+    handle = gradcam_layer(model, arch).register_forward_hook(fwd_hook)
+    try:
+        x = val_tf(img.convert("RGB")).unsqueeze(0).to(DEVICE).requires_grad_(True)
+        model.eval()
+        model.zero_grad()
+        with torch.enable_grad():
+            out = model(x)
+            out[0, class_idx].backward()
+    finally:
+        handle.remove()                           # hooks never pile up
+
+    w = store["grad"].mean(dim=(2, 3), keepdim=True)
+    cam = F.relu((w * store["act"]).sum(dim=1, keepdim=True))
+    cam = F.interpolate(cam, size=(224, 224), mode="bilinear", align_corners=False)
+    cam = cam.squeeze().cpu().numpy()
+    cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+
+    base = np.array(img.convert("RGB").resize((224, 224))).astype(np.float32)
+    heat = (cm.jet(cam)[:, :, :3] * 255).astype(np.float32)
+    return Image.fromarray((0.55 * base + 0.45 * heat).astype(np.uint8))
+
+
+# ═════════════════════════════════════════
+#  SIDEBAR
+# ═════════════════════════════════════════
+with st.sidebar:
+    st.markdown("### ⚙ SETTINGS")
+    arch = st.selectbox("Model architecture (for training)",
+                        ["ResNet-18", "ResNet-50", "EfficientNet-B0", "MobileNetV3-Large"])
+    epochs_in = st.slider("Epochs", 1, 50, 5)
+    batch_size = st.select_slider("Batch size", options=[16, 32, 64, 128], value=32)
+    lr = st.select_slider("Learning rate", options=[1e-4, 3e-4, 5e-4, 1e-3, 3e-3], value=1e-3,
+                          format_func=lambda x: f"{x:.0e}")
+    use_sched = st.checkbox("Cosine LR scheduler", value=True)
+    unfreeze_all = st.checkbox("Fine-tune all layers (slower, needs more data)", value=False)
+    st.markdown("---")
+    threshold = st.slider("Confidence limit for a clear answer", 0.50, 0.99, 0.60, 0.01,
+                          help="Below this, the app says NOT SURE instead of guessing.")
+    st.markdown("---")
+    badge = ('<span class="badge b-gpu">🟢 CUDA GPU</span>' if DEVICE.type == "cuda"
+             else '<span class="badge b-cpu">🔴 CPU</span>')
+    st.markdown(f"**Device:** {badge}", unsafe_allow_html=True)
+    if st.session_state.model_obj is not None:
+        st.success(f"Model ready: {st.session_state.arch}")
     else:
-        st.warning(f"⚠ Dataset not found at: `{data_dir}`")
-        st.info("Expected structure:\n```\ndataset/\n  images/\n    train/\n      bird/ drone/ ...\n    valid/\n      bird/ drone/ ...\n```")
+        st.info("No model yet - train one or load a checkpoint.")
 
+st.markdown("""
+<div class="hud">
+  <div class="hud-title">🛸 AEROVISION AI</div>
+  <div class="hud-sub">BIRD vs DRONE CLASSIFIER &nbsp;|&nbsp; TRANSFER LEARNING &nbsp;|&nbsp; PyTorch</div>
+</div>
+""", unsafe_allow_html=True)
 
-# ══════════════════════════════════════════
-#  TAB 1 — TRAIN
-# ══════════════════════════════════════════
-with tabs[1]:
-    st.markdown("## TRAINING MODULE")
-    if not train_dataset:
-        st.error("Dataset not loaded. Check your Dataset Directory in the sidebar.")
+tab_pred, tab_batch, tab_train, tab_eval = st.tabs(
+    ["🔍 Predict", "📦 Batch Predict", "🚀 Train", "📈 Analytics"])
+
+# ═════════════════════════════════════════
+#  TAB: PREDICT
+# ═════════════════════════════════════════
+with tab_pred:
+    st.markdown("## IS IT A BIRD OR A DRONE?")
+    model = st.session_state.model_obj
+    if model is None:
+        st.info("Go to the **Train** tab and train a model (or upload a .pth checkpoint there) first.")
     else:
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("🚀 START TRAINING"):
-                model = get_model(arch, len(CLASSES), unfreeze_all)
-                # clear cache so we don't reuse old model
-                get_model.clear()
-                model = build_model(arch, len(CLASSES), unfreeze_all)
-                with st.spinner("Initializing training pipeline..."):
-                    model = train_model(model, epochs_input, lr, use_scheduler)
-                st.session_state["model_obj"] = model
-
-        with col_b:
-            if st.button("💾 SAVE CHECKPOINT"):
-                if "model_obj" in st.session_state:
-                    torch.save({
-                        "model_state": st.session_state.model_obj.state_dict(),
-                        "arch":        arch,
-                        "classes":     CLASSES,
-                    }, CHECKPOINT_PATH)
-                    st.success(f"Checkpoint saved → `{CHECKPOINT_PATH}`")
+        up = st.file_uploader("Upload an image (JPG / PNG)", type=["jpg", "jpeg", "png", "webp"])
+        show_cam = st.checkbox("Show GradCAM heat-map (what the model looked at)", value=True)
+        if up:
+            img = Image.open(up).convert("RGB")
+            idx, conf, probs = predict(model, img)
+            c1, c2 = st.columns(2)
+            with c1:
+                if show_cam:
+                    try:
+                        st.image(gradcam_overlay(model, st.session_state.arch, img, idx),
+                                 caption="GradCAM - red = most important region",
+                                 use_container_width=True)
+                    except Exception as e:
+                        st.image(img, caption="Input image", use_container_width=True)
+                        st.caption(f"GradCAM unavailable: {e}")
                 else:
-                    st.warning("Train a model first.")
+                    st.image(img, caption="Input image", use_container_width=True)
+            with c2:
+                st.markdown(verdict_html(idx, conf, threshold), unsafe_allow_html=True)
+                st.markdown("<br>", unsafe_allow_html=True)
+                fig, ax = dark_fig(1, 5, 2.2)
+                ax[0].barh([c.capitalize() for c in CLASSES], probs,
+                           color=["#00ff88" if i == idx else "#1a3a5c" for i in range(len(CLASSES))],
+                           edgecolor="#2a5a7c")
+                ax[0].set_xlim(0, 1)
+                ax[0].set_xlabel("Probability", color="#7fa3c2")
+                for i, p in enumerate(probs):
+                    ax[0].text(min(p + 0.02, 0.85), i, f"{p:.1%}", va="center", color="#c8dff0")
+                plt.tight_layout()
+                st.pyplot(fig)
+                plt.close(fig)
 
-        st.markdown("---")
-        st.markdown("### Load Checkpoint")
-        ckpt_file = st.file_uploader("Upload .pth checkpoint", type=["pth"])
-        if ckpt_file:
-            ckpt = torch.load(io.BytesIO(ckpt_file.read()), map_location=DEVICE)
-            loaded_arch    = ckpt.get("arch", arch)
-            loaded_classes = ckpt.get("classes", CLASSES)
-            loaded_model   = build_model(loaded_arch, len(loaded_classes), False)
-            loaded_model.load_state_dict(ckpt["model_state"])
-            loaded_model.eval()
-            st.session_state["model_obj"] = loaded_model
-            st.session_state["classes"]   = loaded_classes
-            st.success(f"✅ Loaded checkpoint — arch: `{loaded_arch}`, classes: `{loaded_classes}`")
+# ═════════════════════════════════════════
+#  TAB: BATCH PREDICT
+# ═════════════════════════════════════════
+with tab_batch:
+    st.markdown("## BATCH PREDICTION")
+    model = st.session_state.model_obj
+    if model is None:
+        st.info("Train a model or load a checkpoint first.")
+    else:
+        zf = st.file_uploader("Upload a ZIP of images", type=["zip"])
+        if zf:
+            rows = []
+            with zipfile.ZipFile(io.BytesIO(zf.read())) as z:
+                names = [n for n in z.namelist()
+                         if Path(n).suffix.lower() in IMG_EXT and not n.startswith("__MACOSX")]
+                prog = st.progress(0.0)
+                for i, n in enumerate(names):
+                    try:
+                        with z.open(n) as fh:
+                            img = Image.open(fh).convert("RGB")
+                        idx, conf, _ = predict(model, img)
+                        answer = (f"It is a {CLASSES[idx]}" if conf >= threshold
+                                  else f"Not sure (maybe {CLASSES[idx]})")
+                        rows.append({"File": n, "Answer": answer, "Class": CLASSES[idx],
+                                     "Confidence": f"{conf:.1%}"})
+                    except Exception as e:
+                        rows.append({"File": n, "Answer": f"Unreadable ({e})", "Class": "-", "Confidence": "-"})
+                    prog.progress((i + 1) / max(1, len(names)))
+            if rows:
+                df = pd.DataFrame(rows)
+                st.dataframe(df, use_container_width=True)
+                st.download_button("⬇ Download CSV", df.to_csv(index=False),
+                                   "bird_drone_predictions.csv", "text/csv")
+                counts = df[df["Class"].isin(CLASSES)]["Class"].value_counts()
+                if len(counts):
+                    fig, ax = dark_fig(1, 4, 4)
+                    ax[0].pie(counts.values, labels=[c.capitalize() for c in counts.index],
+                              autopct="%1.1f%%", colors=["#00ff88", "#ff6b2b"][:len(counts)],
+                              textprops={"color": "#050a14", "fontsize": 10})
+                    ax[0].set_title("Prediction split", color="#c8dff0")
+                    st.pyplot(fig)
+                    plt.close(fig)
+            else:
+                st.warning("No images found in the ZIP.")
 
-        # Show previous training history if exists
+# ═════════════════════════════════════════
+#  TAB: TRAIN
+# ═════════════════════════════════════════
+with tab_train:
+    st.markdown("## TRAINING")
+    st.markdown("### Option A - Load an existing checkpoint")
+    ck = st.file_uploader("Upload .pth checkpoint", type=["pth"])
+    if ck:
+        try:
+            m, a = load_checkpoint(io.BytesIO(ck.read()))
+            st.session_state.model_obj, st.session_state.arch = m, a
+            st.success(f"Loaded checkpoint ({a}). Go to the Predict tab.")
+        except Exception as e:
+            st.error(f"Could not load checkpoint: {e}")
+
+    st.markdown("---")
+    st.markdown("### Option B - Train from the dataset")
+    try:
+        train_items, val_items = get_data()
+        data_ok = True
+    except Exception as e:
+        data_ok = False
+        st.error(f"Dataset problem: {e}")
+        st.caption("Folders named 'bird' and 'drone' must exist somewhere inside the dataset "
+                   "(optionally under train/ and valid/). To use local files set AEROVISION_DATA_DIR.")
+
+    if data_ok:
+        tr_counts = np.bincount([y for _, y in train_items], minlength=2)
+        va_counts = np.bincount([y for _, y in val_items], minlength=2)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Train images", len(train_items))
+        c2.metric("Validation images", len(val_items))
+        c3.metric("Birds (train)", int(tr_counts[0]))
+        c4.metric("Drones (train)", int(tr_counts[1]))
+        if max(tr_counts) > 2 * max(1, min(tr_counts)):
+            st.warning("Classes are imbalanced - class weights are applied automatically.")
+
+        if st.button("🚀 START TRAINING"):
+            train_loader, val_loader = make_loaders(train_items, val_items, batch_size)
+            model = build_model(arch, unfreeze_all)
+            with st.spinner("Training ..."):
+                model, best = train_model(model, arch, train_loader, val_loader, train_items,
+                                          epochs_in, lr, use_sched)
+            st.session_state.model_obj, st.session_state.arch = model, arch
+            torch.save({"model_state": model.state_dict(), "arch": arch, "classes": CLASSES},
+                       CHECKPOINT_PATH)
+            st.success(f"✅ Done. Best validation accuracy: **{best:.2f}%**. "
+                       f"Saved to `{CHECKPOINT_PATH}`. Open the Predict tab.")
+            st.balloons()
+
+    if st.session_state.model_obj is not None:
+        st.download_button("💾 Download current model (.pth)",
+                           checkpoint_bytes(st.session_state.model_obj, st.session_state.arch),
+                           file_name=CHECKPOINT_PATH)
+
+# ═════════════════════════════════════════
+#  TAB: ANALYTICS
+# ═════════════════════════════════════════
+with tab_eval:
+    st.markdown("## EVALUATION")
+    model = st.session_state.model_obj
+    if model is None:
+        st.info("Train a model or load a checkpoint first.")
+    else:
+        try:
+            _, val_items = get_data()
+            ok = True
+        except Exception as e:
+            ok = False
+            st.warning(f"Dataset not available for evaluation: {e}")
+        if ok and st.button("🔬 Run full evaluation"):
+            val_loader = make_val_loader(val_items, batch_size)
+            with st.spinner("Evaluating on the validation set ..."):
+                cmx, rep = evaluate(model, val_loader)
+            st.metric("Overall accuracy", f"{rep['accuracy'] * 100:.2f}%")
+            st.markdown("### Per-class metrics")
+            st.dataframe(pd.DataFrame({
+                c: {"Precision": f"{rep[c]['precision']:.3f}", "Recall": f"{rep[c]['recall']:.3f}",
+                    "F1-score": f"{rep[c]['f1-score']:.3f}", "Images": int(rep[c]['support'])}
+                for c in CLASSES}).T, use_container_width=True)
+            st.caption("Recall for **drone** = share of real drones that were caught. "
+                       "Missing a drone is usually the costly mistake.")
+            st.markdown("### Confusion matrix")
+            fig, ax = plt.subplots(figsize=(5, 4), facecolor="#050a14")
+            sns.heatmap(cmx, annot=True, fmt="d", cmap="YlOrRd", ax=ax,
+                        xticklabels=CLASSES, yticklabels=CLASSES, linewidths=.5,
+                        annot_kws={"size": 12, "color": "#050a14"})
+            ax.set_xlabel("Predicted", color="#c8dff0")
+            ax.set_ylabel("True", color="#c8dff0")
+            ax.tick_params(colors="#c8dff0")
+            plt.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+
         if os.path.exists(HISTORY_PATH):
             with open(HISTORY_PATH) as f:
-                hist = json.load(f)
-            if hist["train_loss"]:
-                st.markdown("### Previous Training History")
-                fig, axes = plt.subplots(1, 2, figsize=(10, 3), facecolor='#050a14')
-                for ax in axes:
-                    ax.set_facecolor('#0b1628')
-                    ax.tick_params(colors='#4a7090')
-                    for sp in ax.spines.values(): sp.set_color('#1a3a5c')
-                ep = range(1, len(hist["train_loss"]) + 1)
-                axes[0].plot(ep, hist["train_loss"], color='#ff6b2b', lw=2, label='Train')
-                axes[0].plot(ep, hist["val_loss"],   color='#00d4ff', lw=2, label='Val')
-                axes[0].set_title("Loss Curves", color='#c8dff0')
-                axes[0].legend(framealpha=0, labelcolor='#c8dff0', fontsize=8)
-                axes[1].plot(ep, hist["val_acc"], color='#00ff88', lw=2)
-                axes[1].set_title("Val Accuracy (%)", color='#c8dff0')
-                axes[1].set_ylim(0, 100)
+                h = json.load(f)
+            if h.get("train_loss"):
+                st.markdown("### Last training run")
+                fig, ax = dark_fig(2, 10, 3)
+                e = range(1, len(h["train_loss"]) + 1)
+                ax[0].plot(e, h["train_loss"], color="#ff6b2b", lw=2, label="Train")
+                ax[0].plot(e, h["val_loss"], color="#00d4ff", lw=2, label="Val")
+                ax[0].set_title("Loss", color="#c8dff0")
+                ax[0].legend(framealpha=0, labelcolor="#c8dff0", fontsize=8)
+                ax[1].plot(e, h["val_acc"], color="#00ff88", lw=2)
+                ax[1].set_title("Validation accuracy (%)", color="#c8dff0")
+                ax[1].set_ylim(0, 100)
                 plt.tight_layout()
                 st.pyplot(fig)
                 plt.close(fig)
 
-
-# ══════════════════════════════════════════
-#  TAB 2 — PREDICT
-# ══════════════════════════════════════════
-with tabs[2]:
-    st.markdown("## PREDICTION MODULE")
-    active_model = st.session_state.get("model_obj", None)
-    if active_model is None:
-        st.info("Train a model or load a checkpoint first.")
-    else:
-        uploaded = st.file_uploader("Upload aerial image (JPG / PNG)", type=["jpg","jpeg","png"])
-        show_gradcam = st.checkbox("Show GradCAM Heatmap", value=True)
-
-        if uploaded:
-            image = Image.open(uploaded).convert("RGB")
-            label, confidence, probs = predict_image(active_model, image, st.session_state.classes)
-
-            col1, col2 = st.columns([1, 1])
-            with col1:
-                if show_gradcam:
-                    grad_layer = get_gradcam_layer(active_model, arch)
-                    if grad_layer is not None:
-                        gradcam = GradCAM(active_model, grad_layer)
-                        tensor  = val_transform(image).unsqueeze(0).to(DEVICE).requires_grad_(True)
-                        cam_map = gradcam.generate(tensor)
-                        overlay = overlay_gradcam(image.resize((224,224)), cam_map)
-                        st.image(overlay, caption="GradCAM Heatmap", use_column_width=True)
-                    else:
-                        st.image(image, caption="Input Image", use_column_width=True)
-                else:
-                    st.image(image, caption="Input Image", use_column_width=True)
-
-            with col2:
-                st.markdown(f"""
-                <div class="pred-card">
-                    <div style="font-family:'Share Tech Mono',monospace;font-size:0.7rem;color:#4a7090;margin-bottom:0.5rem;">CLASSIFICATION RESULT</div>
-                    <div class="pred-label">{label.upper()}</div>
-                    <div class="pred-conf">{confidence:.2%} confidence</div>
-                </div>
-                """, unsafe_allow_html=True)
-
-                st.markdown("<br>", unsafe_allow_html=True)
-                st.markdown("**Class Probabilities**")
-                prob_df = pd.DataFrame({
-                    "Class": st.session_state.classes,
-                    "Probability": [f"{p:.4f}" for p in probs],
-                    "Confidence %": [f"{p*100:.2f}%" for p in probs],
-                }).set_index("Class")
-                st.dataframe(prob_df, use_container_width=True)
-
-                fig, ax = plt.subplots(figsize=(5, 2.5), facecolor='#050a14')
-                ax.set_facecolor('#0b1628')
-                colors = ['#00d4ff' if c == label else '#1a3a5c'
-                          for c in st.session_state.classes]
-                ax.barh(st.session_state.classes, probs, color=colors, edgecolor='#2a5a7c')
-                ax.set_xlim(0, 1)
-                ax.tick_params(colors='#4a7090', labelsize=8)
-                for sp in ax.spines.values(): sp.set_color('#1a3a5c')
-                ax.set_xlabel("Probability", color='#4a7090', fontsize=8)
-                plt.tight_layout()
-                st.pyplot(fig)
-                plt.close(fig)
-
-
-# ══════════════════════════════════════════
-#  TAB 3 — BATCH PREDICT
-# ══════════════════════════════════════════
-with tabs[3]:
-    st.markdown("## BATCH PREDICTION")
-    active_model = st.session_state.get("model_obj", None)
-    if active_model is None:
-        st.info("Train a model or load a checkpoint first.")
-    else:
-        zip_file = st.file_uploader("Upload ZIP of images", type=["zip"])
-        if zip_file:
-            results = []
-            with zipfile.ZipFile(io.BytesIO(zip_file.read())) as z:
-                image_names = [n for n in z.namelist()
-                               if n.lower().endswith(('.jpg','.jpeg','.png'))]
-                prog = st.progress(0)
-                for i, name in enumerate(image_names):
-                    with z.open(name) as img_file:
-                        img = Image.open(img_file).convert("RGB")
-                        label, conf, _ = predict_image(active_model, img, st.session_state.classes)
-                        results.append({"File": name, "Prediction": label, "Confidence": f"{conf:.2%}"})
-                    prog.progress((i + 1) / len(image_names))
-
-            df = pd.DataFrame(results)
-            st.dataframe(df, use_container_width=True)
-
-            csv = df.to_csv(index=False)
-            st.download_button("⬇ Download CSV", csv, "batch_predictions.csv", "text/csv")
-
-            # Summary pie chart
-            pred_counts = df["Prediction"].value_counts()
-            fig, ax = plt.subplots(figsize=(4, 4), facecolor='#050a14')
-            ax.set_facecolor('#050a14')
-            colors = ['#00d4ff', '#ff6b2b', '#00ff88', '#ff3b5c']
-            wedges, texts, autotexts = ax.pie(
-                pred_counts.values, labels=pred_counts.index,
-                autopct='%1.1f%%', colors=colors[:len(pred_counts)],
-                textprops={'color': '#c8dff0', 'fontsize': 9}
-            )
-            for at in autotexts: at.set_color('#050a14')
-            ax.set_title("Prediction Distribution", color='#c8dff0', pad=10)
-            plt.tight_layout()
-            st.pyplot(fig)
-            plt.close(fig)
-
-
-# ══════════════════════════════════════════
-#  TAB 4 — ANALYTICS
-# ══════════════════════════════════════════
-with tabs[4]:
-    st.markdown("## EVALUATION ANALYTICS")
-    active_model = st.session_state.get("model_obj", None)
-    if active_model is None:
-        st.info("Train a model or load a checkpoint first.")
-    elif not train_dataset:
-        st.warning("Dataset not available for evaluation.")
-    else:
-        if st.button("🔬 Run Full Evaluation"):
-            with st.spinner("Evaluating on validation set..."):
-                cm_arr, report = full_evaluate(active_model, valid_loader, CLASSES)
-
-            # Overall accuracy
-            acc = report["accuracy"]
-            st.metric("Overall Accuracy", f"{acc*100:.2f}%")
-
-            # Per-class metrics
-            st.markdown("### Per-Class Metrics")
-            per_class = {cls: {
-                "Precision": f"{report[cls]['precision']:.3f}",
-                "Recall":    f"{report[cls]['recall']:.3f}",
-                "F1-Score":  f"{report[cls]['f1-score']:.3f}",
-                "Support":   int(report[cls]['support']),
-            } for cls in CLASSES if cls in report}
-            st.dataframe(pd.DataFrame(per_class).T, use_container_width=True)
-
-            # Confusion matrix
-            st.markdown("### Confusion Matrix")
-            fig, ax = plt.subplots(figsize=(6, 5), facecolor='#050a14')
-            ax.set_facecolor('#0b1628')
-            sns.heatmap(cm_arr, annot=True, fmt='d', cmap='YlOrRd',
-                        xticklabels=CLASSES, yticklabels=CLASSES,
-                        ax=ax, linewidths=0.5, linecolor='#1a3a5c',
-                        annot_kws={"size": 11, "color": "#050a14"})
-            ax.set_xlabel("Predicted", color='#c8dff0', fontsize=10)
-            ax.set_ylabel("True",      color='#c8dff0', fontsize=10)
-            ax.tick_params(colors='#c8dff0')
-            ax.set_title("Confusion Matrix", color='#c8dff0', fontsize=12)
-            plt.tight_layout()
-            st.pyplot(fig)
-            plt.close(fig)
-
-
-# ─────────────────────────────────────────
-#  FOOTER
-# ─────────────────────────────────────────
 st.markdown("---")
-st.markdown(
-    '<div style="text-align:center;font-family:\'Share Tech Mono\',monospace;'
-    'font-size:0.65rem;color:#1a3a5c;">'
-    'AeroVision AI v2.0 · PyTorch · GPU-Optimized · Mixed Precision · GradCAM'
-    '</div>',
-    unsafe_allow_html=True
-)
+st.caption("AeroVision AI - Bird vs Drone | PyTorch | Transfer Learning | GradCAM")
