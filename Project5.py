@@ -624,9 +624,20 @@ with tab_pred:
                 st.markdown(verdict_html(idx, conf, threshold), unsafe_allow_html=True)
                 st.markdown("<br>", unsafe_allow_html=True)
                 fig, ax = dark_fig(1, 5, 2.2)
-                ax[0].barh([c.capitalize() for c in CLASSES], probs,
-                           color=["#00ff88" if i == idx else "#1a3a5c" for i in range(len(CLASSES))],
-                           edgecolor="#2a5a7c")
+                fig, ax = dark_fig(1, 5, 2.2)
+
+                probs = np.asarray(probs, dtype=np.float64).flatten()
+
+                ax[0].barh(
+                    y=np.arange(len(CLASSES)),
+                    width=probs,
+                    color=["#00ff88" if i == idx else "#1a3a5c"
+                           for i in range(len(CLASSES))],
+                    edgecolor="#2a5a7c"
+                )
+
+                ax[0].set_yticks(np.arange(len(CLASSES)))
+                ax[0].set_yticklabels([c.capitalize() for c in CLASSES])
                 ax[0].set_xlim(0, 1)
                 ax[0].set_xlabel("Probability", color="#7fa3c2")
                 for i, p in enumerate(probs):
